@@ -1,0 +1,113 @@
+#version 460
+// Ported directly from PocketSplat radix_downsweep.comp (https://github.com/Artemarius/pocketsplat)
+// MIT License — Copyright (c) 2026 Artem Shamsuarov
+// Adapted for Splat Convert Studio V2.0 (Godot 4.6 RenderingDevice UBO + bounds guard).
+//
+// Pass 3 (Subgroup Ballot Variant): Subgroup-size-agnostic 8-round ballot ranking + software pipelining.
+// Designed for desktop GPUs & devices with >= 16-lane subgroup ballot support (selectable via SplatRadixSorter).
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const int kMaxSubgroups = 16;
+
+layout(std430, set = 0, binding = 0) readonly buffer KeysIn { uint keys_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ValsIn { uint vals_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer KeysOut { uint keys_out[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ValsOut { uint vals_out[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Histograms { uint histograms[]; };
+layout(std430, set = 0, binding = 5) readonly buffer SortArgs {
+    uint sort_count;
+    uint num_blocks;
+};
+layout(std430, set = 0, binding = 6) readonly buffer DigitTotals { uint digit_totals[]; };
+layout(std140, set = 0, binding = 7) uniform RadixPassUBO {
+    uvec4 params; // x = shift, y = elements_per_block, z = write_keys, w = pad
+};
+
+shared uint s_spine[256];
+shared uint s_running[256];
+shared uint s_count[kMaxSubgroups * 256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    if (block >= num_blocks) return;
+
+    uint count_len = uint(kMaxSubgroups) * 256u;
+
+    uint digit_total = digit_totals[lid];
+    s_spine[lid] = digit_total;
+    s_running[lid] = 0u;
+    for (uint i = lid; i < count_len; i += 256u) s_count[i] = 0u;
+    barrier();
+
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        uint addend = (lid >= offset) ? s_spine[lid - offset] : 0u;
+        barrier();
+        s_spine[lid] += addend;
+        barrier();
+    }
+    s_spine[lid] += histograms[lid * num_blocks + block] - digit_total;
+    barrier();
+
+    uint shift = params.x;
+    uint epb = params.y;
+    uint write_keys = params.z;
+    uint begin = block * epb;
+    uint end = min(begin + epb, sort_count);
+
+    // Software pipelining: preload first batch
+    uint next_key = (begin + lid < end) ? keys_in[begin + lid] : 0u;
+    uint next_val = (begin + lid < end) ? vals_in[begin + lid] : 0u;
+
+    for (uint batch = begin; batch < end; batch += 256u) {
+        uint index = batch + lid;
+        bool in_range = index < end;
+        uint key = next_key;
+        uint val = next_val;
+
+        uint ahead = index + 256u;
+        if (ahead < end) {
+            next_key = keys_in[ahead];
+            next_val = vals_in[ahead];
+        }
+        uint digit = (key >> shift) & 0xFFu;
+
+        // 8-round subgroup-size-agnostic peer ballot match
+        uvec4 mask = subgroupBallot(true);
+        for (uint bit = 0u; bit < 8u; ++bit) {
+            bool mine = ((digit >> bit) & 1u) == 1u;
+            uvec4 vote = subgroupBallot(mine);
+            mask &= mine ? vote : ~vote;
+        }
+        mask &= subgroupBallot(in_range);
+        uint rank_in_sg = subgroupBallotExclusiveBitCount(mask);
+        uint peers_in_sg = subgroupBallotBitCount(mask);
+
+        if (in_range && rank_in_sg == 0u) {
+            s_count[gl_SubgroupID * 256u + digit] = peers_in_sg;
+        }
+        barrier();
+
+        if (in_range) {
+            uint before_sg = 0u;
+            for (uint sg = 0u; sg < gl_SubgroupID; ++sg) {
+                before_sg += s_count[sg * 256u + digit];
+            }
+            uint dst = s_spine[digit] + s_running[digit] + before_sg + rank_in_sg;
+            if (write_keys != 0u) keys_out[dst] = key;
+            vals_out[dst] = val;
+        }
+        barrier();
+
+        uint total = 0u;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+            total += s_count[sg * 256u + lid];
+            s_count[sg * 256u + lid] = 0u;
+        }
+        s_running[lid] += total;
+        barrier();
+    }
+}

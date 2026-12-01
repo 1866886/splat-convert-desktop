@@ -1,0 +1,43 @@
+Splat Convert Desktop V2.0
+Copyright (c) 2024-2026 Splat Convert Desktop Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+================================================================================
+创作者归属保证 / Creator Output Ownership Guarantee
+================================================================================
+你用本软件编辑、压缩或封装导出的任何 .ply / .sog / .exe / .apk 成品，其版权与
+商业分发权 100% 归你所有，本软件不主张任何权利，无需开源你的业务资产。
+
+All .ply / .sog / .spz / .exe / .apk outputs edited, compressed, or packaged
+using this software belong 100% to their respective creators for copyright and
+commercial distribution. This software claims no rights over your outputs and
+never requires open-sourcing your business assets.
+
+================================================================================
+Upstream Apache 2.0 & Third-Party Notices
+================================================================================
+1. NVIDIA vk_gaussian_splatting (Apache-2.0) — architectural reference for
+   generic GPU frustum culling, stream compaction, and indirect draw design.
+   Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+2. Godot Engine & godot-cpp (MIT) — Copyright (c) 2014-present Godot Engine contributors.
+3. ReconWorldLab/godot-gaussian-splatting (MIT) — CompositorEffect reference.
+4. PlayCanvas Engine / SuperSplat / splat-transform (MIT) — Copyright (c) PlayCanvas Ltd.
+   Direct port (adapted to Godot 4.6 Vulkan Reverse-Z) of GPU visible-only visibility
+   scatter, 12-stop logarithmic Overdraw Heatmap & legend, GPU histogram, footprint-aware
+   2D selection, and 16x16 conservative temporal Hi-Z depth reduction & occlusion culling;
+   plus SOG v2 spec & SH quantization reference.
+5. Artemarius/pocketsplat (MIT) — Copyright (c) 2026 Artem Shamsuarov.
+   Direct port (adapted to Godot 4.6 RenderingDevice UBOs & indirect guards) of
+   Reduce-then-Scan GPU radix sort shaders (upsweep / spine / downsweep Mask & Ballot),
+   256-splat conservative chunk frustum + min-size cull shader, oriented-ellipse
+   circumscribed single-triangle primitive (kDrawMode=3), and compact 32B projected cache.
+6. Niantic Labs SPZ (MIT) — Native .spz format codec.
+7. Microsoft ONNX Runtime & DirectML (MIT) — Local AI inference (SAM 2.1 Tiny / LaMa).
+8. Lucide Icons (ISC) — UI vector iconography.
+
+See THIRD_PARTY_LICENSES.md for complete URLs, copyrights, and full license texts.

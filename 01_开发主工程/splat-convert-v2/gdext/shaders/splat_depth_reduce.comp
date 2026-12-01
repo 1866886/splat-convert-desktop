@@ -1,0 +1,41 @@
+#version 460
+// Splat Convert V2.0 — 4x4 Quarter-Res (= 16x16 Full-Res) Conservative Farthest-Depth Reduction (Tier 2c Hi-Z)
+// Directly ports PlayCanvas SuperSplat `projected-splat-depth-reduce-shader.ts` (MIT, Copyright PlayCanvas Ltd)
+// adapted for Vulkan Reverse-Z (1.0 = near, 0.0 = far -> farthest depth in a block is MIN!).
+// Any uncovered/sky/translucent pixel in the 4x4 quarter-res tile has depth 0.0, forcing block min = 0.0
+// so silhouettes, gaps, and thin edges can NEVER falsely occlude background splats.
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth_tex;
+layout(r32f, set = 0, binding = 1) uniform writeonly image2D u_hiz_out;
+
+shared float s_min_z[16];
+
+void main() {
+    ivec2 depth_sz = textureSize(u_depth_tex, 0);
+    ivec2 hiz_sz = imageSize(u_hiz_out);
+    ivec2 block = ivec2(gl_WorkGroupID.xy);
+    if (block.x >= hiz_sz.x || block.y >= hiz_sz.y) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    ivec2 px = block * 4 + ivec2(int(tid & 3u), int(tid >> 2u));
+
+    float z = 0.0;
+    if (px.x < depth_sz.x && px.y < depth_sz.y) {
+        z = texelFetch(u_depth_tex, px, 0).r;
+    }
+    s_min_z[tid] = z;
+    barrier();
+
+    for (uint stride = 8u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_min_z[tid] = min(s_min_z[tid], s_min_z[tid + stride]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        imageStore(u_hiz_out, block, vec4(s_min_z[0], 0.0, 0.0, 0.0));
+    }
+}

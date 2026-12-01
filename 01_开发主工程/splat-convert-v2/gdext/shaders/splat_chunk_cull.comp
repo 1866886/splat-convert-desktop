@@ -1,0 +1,128 @@
+#version 460
+// Ported from PocketSplat splat_chunk_cull.comp (https://github.com/Artemarius/pocketsplat)
+// MIT License — Copyright (c) 2026 Artem Shamsuarov
+// Adapted for Splat Convert Studio V2.0 (Godot 4.6 RenderingDevice UBO, Reverse-Z frustum,
+// 256-splat conservative AABB + Min Splat Size upper bound, preserving sourceIndex order!).
+//
+// Single 256-thread workgroup scans all 256-splat chunks in ascending order using shared-memory
+// Hillis-Steele prefix scan so surviving chunks preserve memory locality for splat_preprocess.comp.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct ChunkBounds {
+    vec4 min_rad;   // xyz = conservative AABB min, w = reserved/max_radius
+    vec4 max_scale; // xyz = conservative AABB max, w = max unscaled axis scale in chunk
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ChunksBuf {
+    ChunkBounds chunks[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ChunkListBuf {
+    uint chunk_list[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer ChunkDispatchBuf {
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+    uint visible_chunks;
+};
+
+layout(std140, set = 0, binding = 3) uniform ChunkCullUBO {
+    mat4 view_obj0;          // view * obj0_mat
+    mat4 proj_view_obj0;     // proj * view * obj0_mat
+    vec4 focal_and_limits;   // x = fx, y = fy, z = viewport_w, w = viewport_h
+    vec4 cull_params;        // x = near_clip, y = min_splat_size_px, z = eff_scale_mul, w = tan_fov_diag_scale
+    uvec4 counts;            // x = chunk_count, y = pad, z = pad, w = pad
+} u;
+
+shared uint s_scan[256];
+shared uint s_written;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_written = 0u;
+    }
+
+    // Gribb-Hartmann frustum planes from rows of proj_view_obj0 (valid for Vulkan depth [0,1] & Reverse-Z [1,0])
+    mat4 pv = u.proj_view_obj0;
+    vec4 r0 = vec4(pv[0][0], pv[1][0], pv[2][0], pv[3][0]);
+    vec4 r1 = vec4(pv[0][1], pv[1][1], pv[2][1], pv[3][1]);
+    vec4 r2 = vec4(pv[0][2], pv[1][2], pv[2][2], pv[3][2]);
+    vec4 r3 = vec4(pv[0][3], pv[1][3], pv[2][3], pv[3][3]);
+    vec4 planes[6] = vec4[6](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2);
+
+    // View row 2 (for exact closest view-space depth d_min of conservative AABB)
+    vec3 vz_row = vec3(u.view_obj0[0][2], u.view_obj0[1][2], u.view_obj0[2][2]);
+    float vz_t = u.view_obj0[3][2];
+
+    float near_clip = u.cull_params.x;
+    float min_sz_px = u.cull_params.y;
+    float eff_scale = u.cull_params.z;
+    float max_f = max(u.focal_and_limits.x, u.focal_and_limits.y);
+    float fov_diag = u.cull_params.w; // 1.35 * sqrt(1 + tan_x^2 + tan_y^2) conservative upper bound
+    uint chunk_count = u.counts.x;
+
+    barrier();
+
+    for (uint start = 0u; start < chunk_count; start += 256u) {
+        uint c = start + lid;
+        bool visible = false;
+        if (c < chunk_count) {
+            ChunkBounds cb = chunks[c];
+            vec3 mn = cb.min_rad.xyz;
+            vec3 mx = cb.max_scale.xyz;
+            visible = true;
+
+            // 1. Conservative p-vertex frustum cull
+            for (int p = 0; p < 6; ++p) {
+                vec3 v = mix(mn, mx, greaterThan(planes[p].xyz, vec3(0.0)));
+                if (dot(planes[p].xyz, v) + planes[p].w < 0.0) {
+                    visible = false;
+                    break;
+                }
+            }
+
+            // 2. Conservative optional smooth Min Splat Size upper-bound cull (never drops giant floaters!)
+            if (visible && min_sz_px > 0.0) {
+                vec3 near_corner = mix(mn, mx, greaterThan(vz_row, vec3(0.0)));
+                float d_min = -(dot(vz_row, near_corner) + vz_t);
+                if (d_min > max(near_clip, 0.05)) {
+                    float eff_min_diam = min_sz_px * 0.45;
+                    float max_diam_px = 4.0 * cb.max_scale.w * eff_scale * max_f * fov_diag / d_min;
+                    if (max_diam_px < eff_min_diam) {
+                        visible = false;
+                    }
+                }
+            }
+        }
+
+        // Hillis-Steele inclusive prefix sum in shared memory -> preserves ascending chunk order!
+        s_scan[lid] = visible ? 1u : 0u;
+        barrier();
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint addend = (lid >= offset) ? s_scan[lid - offset] : 0u;
+            barrier();
+            s_scan[lid] += addend;
+            barrier();
+        }
+
+        if (visible) {
+            chunk_list[s_written + s_scan[lid] - 1u] = c;
+        }
+        barrier();
+        if (lid == 0u) {
+            s_written += s_scan[255u];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        dispatch_x = s_written;
+        dispatch_y = 1u;
+        dispatch_z = 1u;
+        visible_chunks = s_written;
+    }
+}

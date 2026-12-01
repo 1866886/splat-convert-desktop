@@ -1,0 +1,36 @@
+#version 460
+// Splat Convert V2.0 — GPU Visible-Only Splat ID Bitset Scatter
+// Directly ports PlayCanvas SuperSplat (MIT, Copyright PlayCanvas Ltd)
+// `projected-splat-visibility-shader.ts`: reads exact R32UI visible surface IDs
+// rendered with Hardware Reverse-Z Depth and scatters 1-bit flags into visible_bits[].
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform usampler2D u_id_tex;
+
+layout(std430, set = 0, binding = 1) buffer VisibleMaskBuf {
+    uint visible_bits[];
+};
+
+// Reuses SelectParamsUBO (counts.x = total_splats) -> zero extra buffer & zero OpArrayLength!
+layout(std140, set = 0, binding = 2) uniform VisBoundsUBO {
+    mat4 _view_proj;
+    vec4 _vp_mode;
+    vec4 _shape;
+    vec4 _color;
+    uvec4 counts;
+} u;
+
+void main() {
+    ivec2 sz = textureSize(u_id_tex, 0);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    uint id1 = texelFetch(u_id_tex, px, 0).r;
+    if (id1 == 0u) return;
+
+    uint src_idx = id1 - 1u;
+    if (src_idx < u.counts.x) {
+        atomicOr(visible_bits[src_idx >> 5u], 1u << (src_idx & 31u));
+    }
+}

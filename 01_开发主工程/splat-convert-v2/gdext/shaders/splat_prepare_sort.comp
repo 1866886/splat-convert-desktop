@@ -1,0 +1,47 @@
+#version 460
+// Prepares GPU-driven SortArgs, Indirect Dispatch, and Indirect Draw arguments from atomic visible_count.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer CounterBuf {
+    uint visible_count;
+    uint clamped_count;
+    uint culled_frustum;
+    uint culled_size;
+} counters;
+
+layout(std430, set = 0, binding = 1) writeonly buffer SortArgsBuf {
+    uint sort_count;
+    uint num_blocks;
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+    // VkDrawIndirectCommand (vertexCount, instanceCount, firstVertex, firstInstance)
+    uint draw_vertex_count;
+    uint draw_instance_count;
+    uint draw_first_vertex;
+    uint draw_first_instance;
+} args;
+
+layout(std140, set = 0, binding = 2) uniform PrepParamsUBO {
+    uvec4 params; // x = max_visible, y = elements_per_block
+};
+
+void main() {
+    uint max_vis = params.x;
+    uint epb = params.y;
+    uint n = min(counters.visible_count, max_vis);
+    counters.clamped_count = n;
+    uint blocks = (n + epb - 1u) / epb;
+    args.sort_count = n;
+    args.num_blocks = blocks;
+    args.dispatch_x = blocks;
+    args.dispatch_y = 1u;
+    args.dispatch_z = 1u;
+    // Draw 3 vertices (1 circumscribed equilateral triangle, PocketSplat kDrawMode=3) per splat instance!
+    // Halves vertex shader & primitive assembly load with 100% identical pixels!
+    args.draw_vertex_count = 3u;
+    args.draw_instance_count = n;
+    args.draw_first_vertex = 0u;
+    args.draw_first_instance = 0u;
+}

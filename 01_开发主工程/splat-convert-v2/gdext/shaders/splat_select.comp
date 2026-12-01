@@ -1,0 +1,413 @@
+#version 460
+// Splat Convert V2.0 — GPU Compute 35M-Splat Selection & Filter Kernel
+// Guarantees sourceIndex invariance: operates directly on full static BaseGeomBuf[idx] + StateObjBuf[idx]
+// regardless of Min Splat Size culling, frustum culling, or GPU sort permutation!
+//
+// Modes:
+//   0 = Box (rect_min..rect_max in screen px)
+//   1 = Ellipse (center, radii in screen px)
+//   2 = Lasso / Polygon (2D ray-cast against poly_verts[0..poly_count-1])
+//   3 = Brush (circle at center with radius px)
+//   4 = CSG Analytical Volume (RPN bytecode)
+//   5 = Color Eyedropper (RGB/HSL similarity tolerance)
+//   6 = Opacity Filter (alpha_min..alpha_max)
+//   7 = Size Filter (world max-scale min..max)
+//   8 = Semantic / Inpaint 2D Mask Texture (screen-space binary mask)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct SplatBaseGeom {
+    float px;
+    float py;
+    float pz;
+    uint rgba8;
+    uint scale_xy_f16;
+    uint scale_z_qw_f16;
+    uint quat_xy_f16;
+    uint quat_z_shlabel;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseGeomBuf { SplatBaseGeom geom[]; };
+layout(std430, set = 0, binding = 1) buffer StateObjBuf { uint state_obj[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PolyVertsBuf { vec2 poly_verts[]; };
+layout(std430, set = 0, binding = 3) readonly buffer VisibleMaskBuf {
+    // Optional bitset built from offscreen R32UI ID buffer when visible_only == 1
+    uint visible_bits[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer ChangedBitsBuf {
+    // 1 bit per splat (8 uint32 words per 256-thread workgroup) -> zero global atomics, 32x smaller readback!
+    uint changed_bits[];
+};
+
+shared uint s_changed[8];
+
+layout(std140, set = 0, binding = 5) uniform SelectParams {
+    mat4 view_proj;
+    vec4 viewport_and_mode;  // x = width, y = height, z = mode (0..8), w = bool_op (0=replace, 1=add, 2=subtract, 3=intersect)
+    vec4 shape_params;       // Box: (minx,miny,maxx,maxy); Ellipse/Brush: (cx,cy,rx,ry); Opacity/Size: (minv,maxv,0,0)
+    vec4 filter_color;       // rgb = target color, w = tolerance
+    uvec4 counts;            // x = total_splats, y = poly_count, z = visible_only, w = max_delta_records
+    vec4 mask_info;          // x = mask_w, y = mask_h, z = y_flip, w = footprint_scale (0.0 = center-exact, >0 = SuperSplat footprint radius)
+    mat4 obj_mats[64];
+    uvec4 obj_flags[16];
+    uvec4 csg_header;        // x = prim_count, y = op_count, z = enabled, w = invert
+    uvec4 csg_kinds[6];
+    mat4  csg_inv_mats[24];
+    uvec4 csg_ops[12];
+} u;
+
+layout(set = 0, binding = 6) uniform sampler2D u_mask_tex;
+
+bool eval_csg(vec3 wp) {
+    uint prim_cnt = u.csg_header.x;
+    uint op_cnt = u.csg_header.y;
+    if (prim_cnt == 0u || op_cnt == 0u) return false;
+    bool st[16];
+    int sp = 0;
+    for (uint i = 0u; i < op_cnt && i < 48u; ++i) {
+        uint packed = u.csg_ops[i >> 2u][i & 3u];
+        uint op = packed & 3u;
+        if (op == 0u) {
+            uint idx = packed >> 2u;
+            if (idx < prim_cnt && idx < 24u) {
+                vec3 p = (u.csg_inv_mats[idx] * vec4(wp, 1.0)).xyz;
+                uint kind = u.csg_kinds[idx >> 2u][idx & 3u];
+                bool hit = false;
+                if (kind == 0u) hit = abs(p.x) <= 1.0 && abs(p.y) <= 1.0 && abs(p.z) <= 1.0;
+                else if (kind == 1u) hit = dot(p, p) <= 1.0;
+                else if (kind == 2u) hit = (p.x * p.x + p.z * p.z) <= 1.0 && abs(p.y) <= 1.0;
+                else if (kind == 3u) hit = p.z >= 0.0;
+                else if (kind == 4u) hit = p.z <= 0.0;
+                if (sp < 16) st[sp++] = hit;
+            }
+        } else if (sp >= 2) {
+            bool b = st[--sp];
+            bool a = st[--sp];
+            if (op == 1u) st[sp++] = a || b;
+            else if (op == 2u) st[sp++] = a && !b;
+            else st[sp++] = a && b;
+        }
+    }
+    bool inside = (sp > 0) ? st[sp - 1] : false;
+    return (u.csg_header.w != 0u) ? !inside : inside;
+}
+
+// Exact Dan Sunday Non-Zero Winding Number test (1:1 parity with V1.9 selection.js & SVG fill-rule="nonzero")
+bool point_in_polygon(vec2 pt, uint n) {
+    if (n < 3u) return false;
+    int wn = 0;
+    uint j = n - 1u;
+    for (uint i = 0u; i < n; ++i) {
+        vec2 p1 = poly_verts[j];
+        vec2 p2 = poly_verts[i];
+        if (p1.y <= pt.y) {
+            if (p2.y > pt.y && (p2.x - p1.x) * (pt.y - p1.y) - (pt.x - p1.x) * (p2.y - p1.y) > 0.0) {
+                wn++;
+            }
+        } else {
+            if (p2.y <= pt.y && (p2.x - p1.x) * (pt.y - p1.y) - (pt.x - p1.x) * (p2.y - p1.y) < 0.0) {
+                wn--;
+            }
+        }
+        j = i;
+    }
+    return wn != 0;
+}
+
+bool near_polygon_edge(vec2 pt, uint n, float r_px) {
+    if (n < 2u || r_px <= 0.0) return false;
+    float r2 = r_px * r_px;
+    uint j = n - 1u;
+    for (uint i = 0u; i < n; ++i) {
+        vec2 a = poly_verts[j];
+        vec2 b = poly_verts[i];
+        vec2 ab = b - a;
+        float denom = max(dot(ab, ab), 1e-6);
+        float t = clamp(dot(pt - a, ab) / denom, 0.0, 1.0);
+        vec2 d = pt - (a + ab * t);
+        if (dot(d, d) <= r2) return true;
+        j = i;
+    }
+    return false;
+}
+
+// Continuous capsule-segment brush hit test (1:1 parity with V1.9 selection.js distToSegmentSq)
+bool point_near_brush_stroke(vec2 pt, uint n, float r_px) {
+    if (n == 0u) return false;
+    float r2 = r_px * r_px;
+    if (n == 1u) {
+        vec2 d = pt - poly_verts[0];
+        return dot(d, d) <= r2;
+    }
+    for (uint i = 1u; i < n; ++i) {
+        vec2 a = poly_verts[i - 1u];
+        vec2 b = poly_verts[i];
+        vec2 ab = b - a;
+        float denom = max(dot(ab, ab), 1e-6);
+        float t = clamp(dot(pt - a, ab) / denom, 0.0, 1.0);
+        vec2 d = pt - (a + ab * t);
+        if (dot(d, d) <= r2) return true;
+    }
+    return false;
+}
+
+// Exact projected 2D screen ellipse half-extents (ex_px, ey_px, major_px) matching V1.9 2*sqrt(2)*sigma
+vec3 compute_projected_ellipse_px(SplatBaseGeom g, uint obj_id, uint o_flag, vec2 ndc_xy, float cw, bool is_ortho) {
+    vec2 sxy_f = unpackHalf2x16(g.scale_xy_f16);
+    vec2 sz_qw = unpackHalf2x16(g.scale_z_qw_f16);
+    vec2 qxy = unpackHalf2x16(g.quat_xy_f16);
+    float qz = unpackHalf2x16(g.quat_z_shlabel).x;
+
+    vec3 sc = exp(clamp(vec3(sxy_f.x, sxy_f.y, sz_qw.x), vec3(-18.0), vec3(10.0)));
+    float qx = qxy.x, qy = qxy.y, qw = sz_qw.y;
+    float qlen = sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qlen > 1e-6) {
+        float invq = 1.0 / qlen;
+        qx *= invq; qy *= invq; qz *= invq; qw *= invq;
+    } else {
+        qx = 0.0; qy = 0.0; qz = 0.0; qw = 1.0;
+    }
+
+    float x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+    float xx = qx * x2, xy = qx * y2, xz = qx * z2;
+    float yy = qy * y2, yz = qy * z2, zz = qz * z2;
+    float wx = qw * x2, wy = qw * y2, wz = qw * z2;
+
+    vec3 cols[3];
+    cols[0] = vec3(1.0 - (yy + zz), xy + wz, xz - wy) * sc.x;
+    cols[1] = vec3(xy - wz, 1.0 - (xx + zz), yz + wx) * sc.y;
+    cols[2] = vec3(xz + wy, yz - wx, 1.0 - (xx + yy)) * sc.z;
+
+    if ((o_flag & 2u) != 0u) {
+        mat3 om3 = mat3(u.obj_mats[obj_id]);
+        cols[0] = om3 * cols[0];
+        cols[1] = om3 * cols[1];
+        cols[2] = om3 * cols[2];
+    }
+
+    float sxx = 0.0, sxy = 0.0, syy = 0.0;
+    float inv_cw = is_ortho ? 1.0 : (1.0 / max(cw, 1e-5));
+    for (int k = 0; k < 3; ++k) {
+        vec4 c = u.view_proj * vec4(cols[k], 0.0);
+        float dx = is_ortho ? c.x : (c.x - ndc_xy.x * c.w) * inv_cw;
+        float dy = is_ortho ? c.y : (c.y - ndc_xy.y * c.w) * inv_cw;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+
+    // Use exact selection_footprint_scale (u.mask_info.w, default 1.4832 = sqrt(2.2) matching Rings mode!)
+    float kSigma = clamp(u.mask_info.w, 0.25, 4.0);
+    float ex_ndc = min(0.8, kSigma * sqrt(max(0.0, sxx)));
+    float ey_ndc = min(0.8, kSigma * sqrt(max(0.0, syy)));
+    float mid = 0.5 * (sxx + syy);
+    float disc = sqrt(max(0.0, (sxx - syy) * (sxx - syy) * 0.25 + sxy * sxy));
+    float maj_ndc = min(0.8, kSigma * sqrt(max(0.0, mid + disc)));
+
+    float half_w = 0.5 * u.viewport_and_mode.x;
+    float half_h = 0.5 * u.viewport_and_mode.y;
+    return vec3(ex_ndc * half_w, ey_ndc * half_h, maj_ndc * max(half_w, half_h));
+}
+
+// Exact V1.9 color-grade.js rgb2hsl (1:1 parity for Eyedropper HSV/HSL perceptual tolerance)
+vec3 rgb2hsl(vec3 c) {
+    float maxc = max(max(c.r, c.g), c.b);
+    float minc = min(min(c.r, c.g), c.b);
+    float l = (maxc + minc) * 0.5;
+    float d = maxc - minc;
+    float h = 0.0;
+    float s = 0.0;
+    if (d > 1e-6) {
+        s = (l < 0.5) ? (d / (maxc + minc)) : (d / (2.0 - maxc - minc));
+        if (maxc == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+        else if (maxc == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+        h *= 0.16666667;
+    }
+    return vec3(h, s, l);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid < 8u) {
+        s_changed[lid] = 0u;
+    }
+    barrier();
+
+    uint idx = gl_GlobalInvocationID.x;
+    bool did_change = false;
+
+    if (idx < u.counts.x) {
+        uint st = state_obj[idx];
+        uint flags = st & 0xFFu;
+        uint obj_id = min((st >> 8u) & 0xFFFFu, 63u);
+        uint o_flag = u.obj_flags[obj_id >> 2u][obj_id & 3u];
+
+        // Never touch DELETED (2), HIDDEN (4), LOCKED (8), or hidden-object splats
+        if ((flags & 14u) == 0u && (o_flag & 1u) != 0u) {
+            SplatBaseGeom g = geom[idx];
+            vec3 wp = vec3(g.px, g.py, g.pz);
+            if ((o_flag & 2u) != 0u) {
+                wp = (u.obj_mats[obj_id] * vec4(wp, 1.0)).xyz;
+            }
+
+            uint mode = uint(u.viewport_and_mode.z + 0.5);
+            uint bool_op = uint(u.viewport_and_mode.w + 0.5);
+            bool was_sel = (flags & 1u) != 0u;
+
+            // Active CSG scope constrains screen-space selection tools (100% parity with CPU/V1.9 contract!)
+            bool csg_blocked = (mode != 4u && u.csg_header.z != 0u && u.csg_header.x > 0u && !eval_csg(wp));
+            bool new_sel = was_sel;
+
+            if (csg_blocked) {
+                if (bool_op == 0u) {
+                    new_sel = false;
+                }
+            } else {
+                bool hit = false;
+
+                if (mode <= 3u || mode == 8u) {
+                    // Screen-space projection tools (view_proj is normalized to Vulkan Reverse-Z [0..1])
+                    vec4 clip = u.view_proj * vec4(wp, 1.0);
+                    bool is_ortho = abs(u.view_proj[2][3]) < 1e-4 && abs(u.view_proj[3][3]) > 0.5;
+                    if (is_ortho || clip.w > 1e-5) {
+                        float inv_w = is_ortho ? 1.0 : (1.0 / clip.w);
+                        vec3 ndc = clip.xyz * inv_w;
+                        if (ndc.z >= 0.0 && ndc.z <= 1.0) {
+                            // Screen pixel coordinates with (0,0) at top-left
+                            float sx = (ndc.x * 0.5 + 0.5) * u.viewport_and_mode.x;
+                            float sy = (0.5 - ndc.y * 0.5 * u.mask_info.z) * u.viewport_and_mode.y;
+                            // Exact V1.9 wholeGaussian 2*sqrt(2)*sigma projected 2D ellipse extents (0 = center-exact)
+                            float ex_px = 0.0;
+                            float ey_px = 0.0;
+                            float maj_px = 0.0;
+                            if (u.mask_info.w > 1e-4 && mode <= 3u) {
+                                vec3 ext = compute_projected_ellipse_px(g, obj_id, o_flag, ndc.xy, clip.w, is_ortho);
+                                ex_px = ext.x;
+                                ey_px = ext.y;
+                                maj_px = ext.z;
+                            }
+                            if (mode == 0u) {
+                                hit = (sx + ex_px >= u.shape_params.x && sx - ex_px <= u.shape_params.z &&
+                                       sy + ey_px >= u.shape_params.y && sy - ey_px <= u.shape_params.w);
+                            } else if (mode == 1u) {
+                                vec2 radii = max(u.shape_params.zw + vec2(ex_px, ey_px), vec2(1e-4));
+                                vec2 rel = (vec2(sx, sy) - u.shape_params.xy) / radii;
+                                hit = dot(rel, rel) <= 1.0;
+                            } else if (mode == 2u) {
+                                if (sx + ex_px >= u.shape_params.x && sx - ex_px <= u.shape_params.z &&
+                                    sy + ey_px >= u.shape_params.y && sy - ey_px <= u.shape_params.w) {
+                                    vec2 spt = vec2(sx, sy);
+                                    hit = point_in_polygon(spt, u.counts.y);
+                                    if (!hit && maj_px > 0.0) {
+                                        hit = point_in_polygon(vec2(sx + ex_px, sy), u.counts.y) ||
+                                              point_in_polygon(vec2(sx - ex_px, sy), u.counts.y) ||
+                                              point_in_polygon(vec2(sx, sy + ey_px), u.counts.y) ||
+                                              point_in_polygon(vec2(sx, sy - ey_px), u.counts.y) ||
+                                              near_polygon_edge(spt, u.counts.y, maj_px);
+                                    }
+                                }
+                            } else if (mode == 3u) {
+                                if (u.counts.y > 0u) {
+                                    // Continuous multi-segment brush stroke: shape_params = screen AABB, filter_color.w = brush radius px
+                                    float br = max(1.0, u.filter_color.w) + maj_px;
+                                    if (sx >= (u.shape_params.x - br) && sx <= (u.shape_params.z + br) &&
+                                        sy >= (u.shape_params.y - br) && sy <= (u.shape_params.w + br)) {
+                                        hit = point_near_brush_stroke(vec2(sx, sy), u.counts.y, br);
+                                    }
+                                } else {
+                                    // Legacy single-circle brush call compatibility
+                                    vec2 diff = vec2(sx, sy) - u.shape_params.xy;
+                                    float br = u.shape_params.z + maj_px;
+                                    hit = dot(diff, diff) <= (br * br);
+                                }
+                            } else if (mode == 8u) {
+                                vec2 uv = vec2(sx / max(u.viewport_and_mode.x, 1.0), sy / max(u.viewport_and_mode.y, 1.0));
+                                if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+                                    hit = textureLod(u_mask_tex, uv, 0.0).r > 0.5;
+                                }
+                            }
+                        }
+                    }
+                    // Optional visible-only occlusion filter (checks R32UI ID bitset)
+                    if (hit && u.counts.z != 0u) {
+                        uint word = visible_bits[idx >> 5u];
+                        if ((word & (1u << (idx & 31u))) == 0u) {
+                            hit = false;
+                        }
+                    }
+                } else if (mode == 4u) {
+                    hit = eval_csg(wp);
+                } else if (mode == 5u) {
+                    vec4 rgba = unpackUnorm4x8(g.rgba8);
+                    float tol = max(0.0, u.filter_color.w);
+                    if (u.shape_params.x > 0.5) {
+                        // Exact V1.9 selection.js:382-389 HSL perceptual tolerance
+                        vec3 hsl = rgb2hsl(rgba.rgb);
+                        vec3 thsl = rgb2hsl(u.filter_color.rgb);
+                        float dh = abs(hsl.x - thsl.x);
+                        dh = min(dh, 1.0 - dh);
+                        float ds = abs(hsl.y - thsl.y);
+                        float dl = abs(hsl.z - thsl.z);
+                        hit = (dh <= tol * 0.45 && ds <= tol * 1.4 && dl <= tol * 1.4);
+                    } else {
+                        // Exact V1.9 selection.js:376,390-391 RGB Euclidean tolerance (tolSq = tol^2 * 3)
+                        vec3 diff = rgba.rgb - u.filter_color.rgb;
+                        hit = dot(diff, diff) <= (tol * tol * 3.0);
+                    }
+                } else if (mode == 6u) {
+                    // Integer-exact byte threshold matching CPU float(a8)/255.0f + V1.9 min/max swap guard
+                    int a8 = int((g.rgba8 >> 24u) & 0xFFu);
+                    float lo_f = min(u.shape_params.x, u.shape_params.y);
+                    float hi_f = max(u.shape_params.x, u.shape_params.y);
+                    int lo = int(ceil(lo_f * 255.0 - 1e-4));
+                    int hi = int(floor(hi_f * 255.0 + 1e-4));
+                    hit = (a8 >= lo && a8 <= hi);
+                } else if (mode == 7u) {
+                    // Exact V1.9 selection.js:433-455 world-space object scale multiplier + clamp(-18, 10)
+                    vec2 sxy = unpackHalf2x16(g.scale_xy_f16);
+                    float sz = unpackHalf2x16(g.scale_z_qw_f16).x;
+                    float obj_mul = 1.0;
+                    if ((o_flag & 2u) != 0u) {
+                        mat3 om3 = mat3(u.obj_mats[obj_id]);
+                        float os0 = length(om3[0]);
+                        float os1 = length(om3[1]);
+                        float os2 = length(om3[2]);
+                        obj_mul = ((os0 > 1e-6 ? os0 : 1.0) + (os1 > 1e-6 ? os1 : 1.0) + (os2 > 1e-6 ? os2 : 1.0)) * 0.33333333;
+                    }
+                    float sx = exp(clamp(sxy.x, -18.0, 10.0)) * obj_mul;
+                    float sy = exp(clamp(sxy.y, -18.0, 10.0)) * obj_mul;
+                    float scz = exp(clamp(sz, -18.0, 10.0)) * obj_mul;
+                    float mx = max(max(sx, sy), scz);
+                    float mn = max(1e-6, min(min(sx, sy), scz));
+                    float metric = mx;
+                    if (u.shape_params.z > 1.5) metric = mx / mn;
+                    else if (u.shape_params.z > 0.5) metric = (sx + sy + scz) * 0.33333333;
+                    float lo_f = min(u.shape_params.x, u.shape_params.y);
+                    float hi_f = max(u.shape_params.x, u.shape_params.y);
+                    hit = (metric >= lo_f && metric <= hi_f);
+                }
+
+                if (bool_op == 0u) new_sel = hit;
+                else if (bool_op == 1u) new_sel = was_sel || hit;
+                else if (bool_op == 2u) new_sel = was_sel && !hit;
+                else if (bool_op == 3u) new_sel = was_sel && hit;
+            }
+
+            if (new_sel != was_sel) {
+                uint new_flags = new_sel ? (flags | 1u) : (flags & ~1u);
+                state_obj[idx] = (st & ~0xFFu) | new_flags;
+                did_change = true;
+            }
+        }
+    }
+
+    if (did_change) {
+        atomicOr(s_changed[lid >> 5u], 1u << (lid & 31u));
+    }
+    barrier();
+
+    if (lid < 8u) {
+        changed_bits[gl_WorkGroupID.x * 8u + lid] = s_changed[lid];
+    }
+}

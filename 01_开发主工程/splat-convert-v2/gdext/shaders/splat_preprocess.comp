@@ -1,0 +1,805 @@
+#version 460
+// Splat Convert V2.0 — Mobile-safe GPU Preprocess, Frustum & Min-Splat-Size Culling,
+// Quantized SH0-3 Eval, Camera-Raw Color Grading, CSG Scope Tint, and Range-Normalized 16-bit Log / 32-bit Depth Keygen.
+// Strictly <= 7 SSBOs, workgroup = 256, zero forward-progress assumptions, zero 64-bit atomics.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Specialization constants (int matches Godot 4.6 RD PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT):
+// PROFILE_MODE: 0 = EDIT_PROFILE, 1 = STAGE_PROFILE
+layout(constant_id = 0) const int kProfileMode = 0;
+
+struct SplatBaseGeom {
+    float px;
+    float py;
+    float pz;
+    uint rgba8;
+    uint scale_xy_f16;
+    uint scale_z_qw_f16;
+    uint quat_xy_f16;
+    uint quat_z_shlabel; // low16 = f16(qz), high16 = uint16 sog palette label
+};
+
+// Compact 32-byte ProjectedSplat (2 x uvec4: -33.3% VRAM & bandwidth vs 48B!)
+// Full FP32 NDC + Reverse-Z, FP16 oriented axes, FP16 HDR RGBA, 28-bit src_idx (up to 268M) + 4-bit flags!
+struct ProjectedSplat32 {
+    float ndc_x;
+    float ndc_y;
+    float ndc_z;
+    uint axis1_f16;
+    uint axis2_f16;
+    uint col_rg_f16;
+    uint col_ba_f16;
+    uint src_and_flags;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseGeomBuf {
+    SplatBaseGeom geom[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer StateObjBuf {
+    // bits 0..7: flags (1=SELECTED, 2=DELETED, 4=HIDDEN, 8=LOCKED)
+    // bits 8..23: object_id
+    uint state_obj[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer ShDataBuf {
+    // sh_mode == 1 (SOG palette): centroid table packed as half2 (24 uint32 per centroid = 48 halfs: 15 coeffs * 3 + 3 pad)
+    // sh_mode == 2 (PLY chunked 8-bit): 12 uint32 per splat (48 int8 = 45 coeffs + 3 pad), scaled by sh_scale_lut[splat/256]
+    uint sh_words[];
+};
+
+layout(std140, set = 0, binding = 3) uniform FrameParams {
+    mat4 view_mat;
+    mat4 proj_mat;          // Godot Reverse-Z projection
+    vec4 cam_pos_near;      // xyz = world cam pos, w = near
+    vec4 viewport_info;     // x = width, y = height, z = fx_px, w = fy_px
+    vec4 depth_params;      // x = log_d_min, y = inv_log_d_span, z = min_splat_size_px, w = splat_scale_mul
+    uvec4 counts_flags;     // x = total_splats, y = max_visible, z = flags_mask, w = sh_info
+                            // flags_mask: bit0=radial_sort, bit1=use_32bit_key, bit2=ortho, bit3=show_selected_tint,
+                            //             bit4=grade_active, bit5=csg_tint_active, bit6=split_compare, bit7=rings_mode,
+                            //             bit8=hide_unselected_isolate, bit9=stage_relight, bit10=use_chunk_list
+                            // sh_info: bits0..3 = active_sh_degree (0..3), bits4..7 = sh_mode (0=none,1=sog_palette,2=ply_i8),
+                            //          bits8..15 = sog_coeffs_per_chan (3/8/15), bits16..31 = palette_stride_words
+    vec4 split_and_misc;    // x = split_x_ndc (-1..1), y = opacity_mul, z = ring_width, w = csg_tint_strength
+
+    // Camera-Raw color grade parameters (matching V1.9 color-grade.js bit-for-bit)
+    vec4 cg_levels;         // x = blackPoint, y = whitePoint, z = gamma, w = exposure
+    vec4 cg_out_light;      // x = outBlack, y = outWhite, z = contrast, w = transparency
+    vec4 cg_tones;          // x = highlights, y = shadows, z = whites, w = blacks
+    vec4 cg_color;          // x = temperature, y = tintShift, z = vibrance, w = saturation
+    vec4 cg_tint_lut;       // xyz = legacy tint, w = lutIntensity
+    vec4 cg_hsl_h0;         // bands 0..3 hue
+    vec4 cg_hsl_h1;         // bands 4..7 hue
+    vec4 cg_hsl_s0;         // bands 0..3 sat
+    vec4 cg_hsl_s1;         // bands 4..7 sat
+    vec4 cg_hsl_l0;         // bands 0..3 light
+    vec4 cg_hsl_l1;         // bands 4..7 light
+    vec4 cg_pc_target;      // xyz = targetHsl, w = enabled_and_vis (0=off, 1=active, 2=visualizeRange)
+    vec4 cg_pc_params;      // x = tolerance, y = colorRange, z = hue, w = sat
+    vec4 cg_pc_light;       // x = light, y = brightness, z = ply_sh_scale, w = curve_enabled (1.0/0.0)
+    uvec4 cg_curve_lut[64]; // 256 packed RGBA8 entries: R=master RGB, G=Red, B=Green, A=Blue
+
+    // Stage lighting / SH probe global modulation (STAGE_PROFILE)
+    vec4 stage_light_dir;   // xyz = sun dir, w = lighting_blend
+    vec4 stage_light_col;   // rgb = sun/ambient tint, w = exposure_mul
+
+    // Multi-object transforms (up to 64 objects, matrix in source space)
+    mat4 obj_mats[64];
+    uvec4 obj_flags[16];    // 64 uint8 packed: bit0 = visible, bit1 = has_non_identity_mat, bit2 = active_grade_target
+
+    // Analytical RPN CSG program (up to 24 primitives, 48 instructions) for real-time cyan-blue scope tint
+    uvec4 csg_header;       // x = prim_count, y = op_count, z = enabled, w = invert
+    uvec4 csg_kinds[6];     // 24 uint8/uint32 packed (4 per uvec4)
+    mat4  csg_inv_mats[24];
+    uvec4 csg_ops[12];      // 48 uint32 packed (4 per uvec4)
+
+    // Tier 2c: SuperSplat Temporal Hi-Z Occlusion Culling (previous frame reprojection)
+    mat4  prev_view_proj;
+    vec4  prev_view_z_row;  // Row 2 of prev_view: prev_depth = -dot(prev_view_z_row, vec4(world_pos, 1))
+    vec4  prev_clip_z;      // x = p22, y = p32, z = is_ortho, w = prev_y_flip
+    vec4  prev_hiz_info;    // x = prev_w, y = prev_h, z = prev_fx, w = enabled (1.0 / 0.0)
+
+    // Non-destructive 3DGS Heap Measurement Temporary View Modes (1:1 V1.9 splat-shaders.js:157-268)
+    uvec4 measure_viz_header;       // x = mode (0..3), y = poly_count (0..48)
+    vec4  measure_origin;           // xyz = basePlane.origin
+    vec4  measure_normal;           // xyz = basePlane.normal
+    vec4  measure_axis_u;           // xyz = basePlane.u
+    vec4  measure_axis_v;           // xyz = basePlane.v
+    vec4  measure_poly_bounds;      // (minU, minV, maxU, maxV)
+    vec4  measure_viz_params;       // (maxHeight, translucentAlpha, gridGhostAlpha, 0)
+    vec4  measure_poly_packed[24];  // xy = vertex 2k, zw = vertex 2k+1
+} u;
+
+layout(set = 0, binding = 4) uniform sampler2D u_lut_tex;
+layout(set = 0, binding = 10) uniform sampler2D u_hiz_tex;
+
+layout(std430, set = 0, binding = 5) writeonly buffer ProjectedBuf {
+    ProjectedSplat32 projected[];
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer SortKeysBuf {
+    uint sort_keys[];
+};
+
+layout(std430, set = 0, binding = 7) writeonly buffer SortValsBuf {
+    uint sort_vals[];
+};
+
+layout(std430, set = 0, binding = 8) buffer CounterBuf {
+    uint visible_count;
+    uint clamped_count;
+    uint culled_frustum;
+    uint culled_size;
+} counters;
+
+layout(std430, set = 0, binding = 9) readonly buffer ChunkListBuf {
+    uint chunk_list[];
+};
+
+vec2 fetch_measure_vertex(uint idx) {
+    uint slot = idx >> 1u;
+    vec4 packed = u.measure_poly_packed[slot];
+    return ((idx & 1u) == 0u) ? packed.xy : packed.zw;
+}
+
+bool point_in_measure_poly(vec2 p) {
+    uint cnt = u.measure_viz_header.y;
+    if (cnt < 3u) return false;
+    if (p.x < u.measure_poly_bounds.x || p.x > u.measure_poly_bounds.z ||
+        p.y < u.measure_poly_bounds.y || p.y > u.measure_poly_bounds.w) {
+        return false;
+    }
+    int wn = 0;
+    vec2 vPrev = fetch_measure_vertex(cnt - 1u);
+    for (uint i = 0u; i < 48u; ++i) {
+        if (i >= cnt) break;
+        vec2 vCur = fetch_measure_vertex(i);
+        if (vPrev.y <= p.y) {
+            if (vCur.y > p.y && (vCur.x - vPrev.x) * (p.y - vPrev.y) - (p.x - vPrev.x) * (vCur.y - vPrev.y) > 0.0) {
+                wn++;
+            }
+        } else {
+            if (vCur.y <= p.y && (vCur.x - vPrev.x) * (p.y - vPrev.y) - (p.x - vPrev.x) * (vCur.y - vPrev.y) < 0.0) {
+                wn--;
+            }
+        }
+        vPrev = vCur;
+    }
+    return wn != 0;
+}
+
+vec3 height_heatmap_ramp(float t) {
+    float x = clamp(t, 0.0, 1.0);
+    vec3 c0 = vec3(0.11, 0.34, 0.96);
+    vec3 c1 = vec3(0.06, 0.78, 0.92);
+    vec3 c2 = vec3(0.20, 0.86, 0.36);
+    vec3 c3 = vec3(0.98, 0.82, 0.14);
+    vec3 c4 = vec3(0.96, 0.18, 0.16);
+    if (x < 0.25) return mix(c0, c1, x * 4.0);
+    if (x < 0.50) return mix(c1, c2, (x - 0.25) * 4.0);
+    if (x < 0.75) return mix(c2, c3, (x - 0.50) * 4.0);
+    return mix(c3, c4, (x - 0.75) * 4.0);
+}
+
+vec4 apply_measure_viz_override(vec3 col, float a, vec3 world_pos) {
+    uint mode = u.measure_viz_header.x;
+    if (mode == 0u || u.measure_viz_header.y < 3u) return vec4(col, a);
+    vec3 rel = world_pos - u.measure_origin.xyz;
+    vec2 uv = vec2(dot(rel, u.measure_axis_u.xyz), dot(rel, u.measure_axis_v.xyz));
+    if (!point_in_measure_poly(uv)) return vec4(col, a);
+    float h = dot(rel, u.measure_normal.xyz);
+    float maxH = max(0.02, u.measure_viz_params.x);
+    if (h < -maxH * 0.22) return vec4(col, a);
+    if (mode == 1u) {
+        return vec4(col, a * u.measure_viz_params.y);
+    } else if (mode == 2u) {
+        vec3 heat = height_heatmap_ramp(h / maxH);
+        return vec4(mix(col, heat, 0.78), a);
+    } else if (mode == 3u) {
+        return vec4(col, a * u.measure_viz_params.z);
+    }
+    return vec4(col, a);
+}
+
+// SH constants (exact 3DGS / PlayCanvas / V1.9 values)
+const float SH_C1 = 0.4886025119029199;
+const float SH_C2_0 =  1.0925484305920792;
+const float SH_C2_1 = -1.0925484305920792;
+const float SH_C2_2 =  0.31539156525252005;
+const float SH_C2_3 = -1.0925484305920792;
+const float SH_C2_4 =  0.5462742152960396;
+const float SH_C3_0 = -0.5900435899266435;
+const float SH_C3_1 =  2.890611442640554;
+const float SH_C3_2 = -0.4570457994644658;
+const float SH_C3_3 =  0.3731763325901154;
+const float SH_C3_4 = -0.4570457994644658;
+const float SH_C3_5 =  1.445305721320277;
+const float SH_C3_6 = -0.5900435899266435;
+
+vec3 read_sh_coeff(uint base_word, uint coeff_idx, uint sh_mode, float ply_scale) {
+    if (sh_mode == 1u) {
+        // SOG palette: packed half2, 24 uint32 per centroid (48 halfs)
+        uint h_idx = coeff_idx * 3u;
+        uint w0 = sh_words[base_word + (h_idx >> 1u)];
+        uint w1 = sh_words[base_word + ((h_idx + 1u) >> 1u)];
+        uint w2 = sh_words[base_word + ((h_idx + 2u) >> 1u)];
+        vec2 p0 = unpackHalf2x16(w0);
+        vec2 p1 = unpackHalf2x16(w1);
+        vec2 p2 = unpackHalf2x16(w2);
+        float c0 = ((h_idx & 1u) == 0u) ? p0.x : p0.y;
+        float c1 = (((h_idx + 1u) & 1u) == 0u) ? p1.x : p1.y;
+        float c2 = (((h_idx + 2u) & 1u) == 0u) ? p2.x : p2.y;
+        return vec3(c0, c1, c2);
+    } else {
+        // PLY / SPZ 8-bit signed quantized: 12 uint32 per splat (48 int8)
+        uint b_idx = coeff_idx * 3u;
+        uint w0 = sh_words[base_word + (b_idx >> 2u)];
+        uint w1 = sh_words[base_word + ((b_idx + 1u) >> 2u)];
+        uint w2 = sh_words[base_word + ((b_idx + 2u) >> 2u)];
+        int s0 = int(w0 << (24u - ((b_idx & 3u) * 8u))) >> 24;
+        int s1 = int(w1 << (24u - (((b_idx + 1u) & 3u) * 8u))) >> 24;
+        int s2 = int(w2 << (24u - (((b_idx + 2u) & 3u) * 8u))) >> 24;
+        return vec3(float(s0), float(s1), float(s2)) * (ply_scale / 127.0);
+    }
+}
+
+vec3 eval_sh_rest(uint splat_idx, uint sh_label, vec3 dir, uint sh_deg, uint sh_mode, uint stride_words) {
+    if (sh_deg == 0u || sh_mode == 0u) return vec3(0.0);
+    uint base_word = (sh_mode == 1u) ? (sh_label * stride_words) : (splat_idx * 12u);
+    float ply_s = u.cg_pc_light.z;
+    float x = dir.x, y = dir.y, z = dir.z;
+    vec3 res = vec3(0.0);
+
+    // Band 1 (coeffs 0..2)
+    res += SH_C1 * (-y * read_sh_coeff(base_word, 0u, sh_mode, ply_s)
+                    + z * read_sh_coeff(base_word, 1u, sh_mode, ply_s)
+                    - x * read_sh_coeff(base_word, 2u, sh_mode, ply_s));
+
+    if (sh_deg >= 2u) {
+        float xx = x * x, yy = y * y, zz = z * z;
+        float xy = x * y, yz = y * z, xz = x * z;
+        res += (SH_C2_0 * xy) * read_sh_coeff(base_word, 3u, sh_mode, ply_s)
+             + (SH_C2_1 * yz) * read_sh_coeff(base_word, 4u, sh_mode, ply_s)
+             + (SH_C2_2 * (2.0 * zz - xx - yy)) * read_sh_coeff(base_word, 5u, sh_mode, ply_s)
+             + (SH_C2_3 * xz) * read_sh_coeff(base_word, 6u, sh_mode, ply_s)
+             + (SH_C2_4 * (xx - yy)) * read_sh_coeff(base_word, 7u, sh_mode, ply_s);
+
+        if (sh_deg >= 3u) {
+            res += (SH_C3_0 * y * (3.0 * xx - yy)) * read_sh_coeff(base_word, 8u, sh_mode, ply_s)
+                 + (SH_C3_1 * xy * z) * read_sh_coeff(base_word, 9u, sh_mode, ply_s)
+                 + (SH_C3_2 * y * (4.0 * zz - xx - yy)) * read_sh_coeff(base_word, 10u, sh_mode, ply_s)
+                 + (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) * read_sh_coeff(base_word, 11u, sh_mode, ply_s)
+                 + (SH_C3_4 * x * (4.0 * zz - xx - yy)) * read_sh_coeff(base_word, 12u, sh_mode, ply_s)
+                 + (SH_C3_5 * z * (xx - yy)) * read_sh_coeff(base_word, 13u, sh_mode, ply_s)
+                 + (SH_C3_6 * x * (xx - 3.0 * yy)) * read_sh_coeff(base_word, 14u, sh_mode, ply_s);
+        }
+    }
+    return res;
+}
+
+mat3 quat_to_mat3(vec4 q) {
+    // q = (x, y, z, w)
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    return mat3(
+        vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)),
+        vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)),
+        vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy))
+    );
+}
+
+vec3 rgb2hsl(vec3 c) {
+    float maxc = max(c.r, max(c.g, c.b));
+    float minc = min(c.r, min(c.g, c.b));
+    float l = 0.5 * (maxc + minc);
+    float d = maxc - minc;
+    float h = 0.0;
+    float s = 0.0;
+    if (d > 1e-6) {
+        s = (l < 0.5) ? (d / (maxc + minc)) : (d / (2.0 - maxc - minc));
+        if (maxc == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+        else if (maxc == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+        h *= 0.16666667;
+    }
+    return vec3(h, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+    if (t < 0.0) t += 1.0;
+    if (t > 1.0) t -= 1.0;
+    if (t < 0.16666667) return p + (q - p) * 6.0 * t;
+    if (t < 0.5) return q;
+    if (t < 0.66666667) return p + (q - p) * (0.66666667 - t) * 6.0;
+    return p;
+}
+
+vec3 hsl2rgb(vec3 hsl) {
+    if (hsl.y < 1e-6) return vec3(hsl.z);
+    float q = (hsl.z < 0.5) ? (hsl.z * (1.0 + hsl.y)) : (hsl.z + hsl.y - hsl.z * hsl.y);
+    float p = 2.0 * hsl.z - q;
+    return vec3(
+        hue2rgb(p, q, hsl.x + 0.33333333),
+        hue2rgb(p, q, hsl.x),
+        hue2rgb(p, q, hsl.x - 0.33333333)
+    );
+}
+
+vec3 sample_lut_16(vec3 c) {
+    vec3 sc = clamp(c, 0.0, 1.0) * 15.0;
+    float b0 = floor(sc.b);
+    float b1 = min(15.0, b0 + 1.0);
+    float fb = sc.b - b0;
+    float u0 = (b0 * 16.0 + sc.r + 0.5) / 256.0;
+    float u1 = (b1 * 16.0 + sc.r + 0.5) / 256.0;
+    float v  = (sc.g + 0.5) / 16.0;
+    vec3 c0 = textureLod(u_lut_tex, vec2(u0, v), 0.0).rgb;
+    vec3 c1 = textureLod(u_lut_tex, vec2(u1, v), 0.0).rgb;
+    return mix(c0, c1, fb);
+}
+
+vec4 fetch_curve_entry(uint idx) {
+    uint w = u.cg_curve_lut[idx >> 2u][idx & 3u];
+    return unpackUnorm4x8(w);
+}
+
+vec3 apply_tone_curve(vec3 c) {
+    // Per-channel R/G/B (packed in G/B/A), then Master RGB (packed in R)
+    vec3 f = clamp(c, 0.0, 1.0) * 255.0;
+    uvec3 i0 = uvec3(floor(f));
+    uvec3 i1 = min(uvec3(255u), i0 + uvec3(1u));
+    vec3 t = f - vec3(i0);
+    float rr = mix(fetch_curve_entry(i0.r).g, fetch_curve_entry(i1.r).g, t.r);
+    float gg = mix(fetch_curve_entry(i0.g).b, fetch_curve_entry(i1.g).b, t.g);
+    float bb = mix(fetch_curve_entry(i0.b).a, fetch_curve_entry(i1.b).a, t.b);
+
+    vec3 fm = clamp(vec3(rr, gg, bb), 0.0, 1.0) * 255.0;
+    uvec3 m0 = uvec3(floor(fm));
+    uvec3 m1 = min(uvec3(255u), m0 + uvec3(1u));
+    vec3 tm = fm - vec3(m0);
+    return vec3(
+        mix(fetch_curve_entry(m0.r).r, fetch_curve_entry(m1.r).r, tm.r),
+        mix(fetch_curve_entry(m0.g).r, fetch_curve_entry(m1.g).r, tm.g),
+        mix(fetch_curve_entry(m0.b).r, fetch_curve_entry(m1.b).r, tm.b)
+    );
+}
+
+vec4 apply_color_grade(vec3 rgb, float alpha) {
+    float expGain = exp2(u.cg_levels.w);
+    float bp = u.cg_levels.x;
+    float wp = u.cg_levels.y;
+    float invSpan = 1.0 / max(0.001, wp - bp);
+    float temp = u.cg_color.x;
+    float ts = u.cg_color.y;
+
+    vec3 tint = u.cg_tint_lut.xyz * vec3(1.0 + ts * 0.22, 1.0 - ts * 0.45, 1.0 + ts * 0.22);
+    vec3 scaleRgb = vec3(expGain * invSpan) * tint * vec3(1.0 + temp, 1.0, 1.0 - temp);
+
+    vec3 c = (rgb - vec3(bp)) * scaleRgb + vec3(u.cg_pc_light.y);
+    c = (c - vec3(0.5)) * u.cg_out_light.z + vec3(0.5);
+
+    // Tonal shaping (shadows, highlights, blacks, whites)
+    if (dot(abs(u.cg_tones), vec4(1.0)) > 1e-4) {
+        float lum = clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        float invL = 1.0 - lum;
+        float shW = invL * invL;
+        float hiW = lum * lum;
+        float delta = u.cg_tones.y * 0.34 * shW
+                    + u.cg_tones.x * 0.34 * hiW
+                    + u.cg_tones.w * 0.28 * (shW * invL)
+                    + u.cg_tones.z * 0.28 * (hiW * lum);
+        c += vec3(delta);
+    }
+
+    // Vibrance
+    if (abs(u.cg_color.z) > 1e-4) {
+        float curSat = clamp(max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)), 0.0, 1.0);
+        float greyV = dot(c, vec3(0.299, 0.587, 0.114));
+        float vibGain = 1.0 + u.cg_color.z * (1.0 - curSat) * 0.85;
+        c = mix(vec3(greyV), c, vibGain);
+    }
+
+    // Saturation
+    float grey = dot(c, vec3(0.299, 0.587, 0.114));
+    c = clamp(mix(vec3(grey), c, u.cg_color.w), 0.0, 1.0);
+
+    // Midtone Gamma
+    if (abs(u.cg_levels.z - 1.0) > 1e-3) {
+        c = pow(max(c, vec3(1e-4)), vec3(1.0 / max(0.1, u.cg_levels.z)));
+    }
+
+    // 4-Channel Tone Curve (RGB / R / G / B)
+    if (u.cg_pc_light.w > 0.5) {
+        c = apply_tone_curve(c);
+    }
+
+    // 8-Band HSL
+    float hslSum = dot(abs(u.cg_hsl_h0), vec4(1.0)) + dot(abs(u.cg_hsl_h1), vec4(1.0))
+                 + dot(abs(u.cg_hsl_s0), vec4(1.0)) + dot(abs(u.cg_hsl_s1), vec4(1.0))
+                 + dot(abs(u.cg_hsl_l0), vec4(1.0)) + dot(abs(u.cg_hsl_l1), vec4(1.0));
+    if (hslSum > 1e-4) {
+        const float centers[8] = float[8](0.0, 30.0/360.0, 60.0/360.0, 120.0/360.0, 165.0/360.0, 220.0/360.0, 275.0/360.0, 315.0/360.0);
+        const float hwidths[8] = float[8](20.0/360.0, 20.0/360.0, 20.0/360.0, 25.0/360.0, 20.0/360.0, 25.0/360.0, 20.0/360.0, 20.0/360.0);
+        vec3 hsl = rgb2hsl(c);
+        float tw = 0.0, sh = 0.0, ss = 0.0, sl = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            float d = abs(hsl.x - centers[i]);
+            d = min(d, 1.0 - d);
+            float hw = hwidths[i];
+            if (d < hw) {
+                float t = 1.0 - d / hw;
+                float w = t * t * (3.0 - 2.0 * t);
+                tw += w;
+                float hh = (i < 4) ? u.cg_hsl_h0[i] : u.cg_hsl_h1[i - 4];
+                float hs = (i < 4) ? u.cg_hsl_s0[i] : u.cg_hsl_s1[i - 4];
+                float hl = (i < 4) ? u.cg_hsl_l0[i] : u.cg_hsl_l1[i - 4];
+                sh += w * hh; ss += w * hs; sl += w * hl;
+            }
+        }
+        if (tw > 1e-4) {
+            float invW = 1.0 / tw;
+            c = hsl2rgb(vec3(fract(hsl.x + sh * invW), clamp(hsl.y + ss * invW, 0.0, 1.0), clamp(hsl.z + sl * invW, 0.0, 1.0)));
+        }
+    }
+
+    // Point Color
+    if (u.cg_pc_target.w > 0.5) {
+        vec3 hsl = rgb2hsl(c);
+        float dh = abs(hsl.x - u.cg_pc_target.x);
+        dh = min(dh, 1.0 - dh);
+        float hw = max(0.015, u.cg_pc_params.x * 0.36);
+        float wh = smoothstep(0.0, 1.0, 1.0 - dh / hw);
+        float satTol = 0.14 + u.cg_pc_params.y * 0.86;
+        float ds = abs(hsl.y - u.cg_pc_target.y);
+        float ws = smoothstep(0.0, 1.0, 1.0 - max(0.0, ds - satTol * 0.32) / (satTol * 0.68 + 1e-4));
+        float lumTol = 0.18 + u.cg_pc_params.y * 0.82;
+        float dl = abs(hsl.z - u.cg_pc_target.z);
+        float wl = smoothstep(0.0, 1.0, 1.0 - max(0.0, dl - lumTol * 0.32) / (lumTol * 0.68 + 1e-4));
+        float wpc = wh * ws * wl;
+        if (u.cg_pc_target.w > 1.5) {
+            float lumVis = dot(c, vec3(0.299, 0.587, 0.114)) * 0.45;
+            c = mix(vec3(lumVis), c, wpc);
+        } else if (wpc > 1e-4) {
+            c = hsl2rgb(vec3(
+                fract(hsl.x + u.cg_pc_params.z * wpc),
+                clamp(hsl.y + u.cg_pc_params.w * wpc, 0.0, 1.0),
+                clamp(hsl.z + u.cg_pc_light.x * wpc, 0.0, 1.0)
+            ));
+        }
+    }
+
+    // 16^3 3D LUT
+    if (u.cg_tint_lut.w > 1e-4) {
+        c = mix(c, sample_lut_16(c), clamp(u.cg_tint_lut.w, 0.0, 1.0));
+    }
+
+    // Output Levels
+    if (abs(u.cg_out_light.x) > 1e-4 || abs(u.cg_out_light.y - 1.0) > 1e-4) {
+        c = vec3(u.cg_out_light.x) + clamp(c, 0.0, 1.0) * (u.cg_out_light.y - u.cg_out_light.x);
+    }
+
+    return vec4(clamp(c, 0.0, 1.0), clamp(alpha * u.cg_out_light.w, 0.0, 1.0));
+}
+
+bool eval_csg_world(vec3 wp) {
+    uint prim_cnt = u.csg_header.x;
+    uint op_cnt = u.csg_header.y;
+    if (prim_cnt == 0u || op_cnt == 0u) return false;
+    bool st[16];
+    int sp = 0;
+    for (uint i = 0u; i < op_cnt && i < 48u; ++i) {
+        uint packed = u.csg_ops[i >> 2u][i & 3u];
+        uint op = packed & 3u;
+        if (op == 0u) {
+            uint idx = packed >> 2u;
+            if (idx < prim_cnt && idx < 24u) {
+                vec3 p = (u.csg_inv_mats[idx] * vec4(wp, 1.0)).xyz;
+                uint kind = u.csg_kinds[idx >> 2u][idx & 3u];
+                bool hit = false;
+                if (kind == 0u) hit = abs(p.x) <= 1.0 && abs(p.y) <= 1.0 && abs(p.z) <= 1.0;
+                else if (kind == 1u) hit = dot(p, p) <= 1.0;
+                else if (kind == 2u) hit = (p.x * p.x + p.z * p.z) <= 1.0 && abs(p.y) <= 1.0;
+                else if (kind == 3u) hit = p.z >= 0.0;
+                else if (kind == 4u) hit = p.z <= 0.0;
+                if (sp < 16) st[sp++] = hit;
+            }
+        } else if (sp >= 2) {
+            bool b = st[--sp];
+            bool a = st[--sp];
+            if (op == 1u) st[sp++] = a || b;
+            else if (op == 2u) st[sp++] = a && !b;
+            else st[sp++] = a && b;
+        }
+    }
+    bool inside = (sp > 0) ? st[sp - 1] : false;
+    return (u.csg_header.w != 0u) ? !inside : inside;
+}
+
+uint get_obj_flag(uint obj_id) {
+    uint clamped = min(obj_id, 63u);
+    uint word = u.obj_flags[clamped >> 2u][clamped & 3u];
+    return word;
+}
+
+void main() {
+    uint global_flags = u.counts_flags.z;
+    uint r_idx = ((global_flags & 1024u) != 0u)
+        ? (chunk_list[gl_WorkGroupID.x] * 256u + gl_LocalInvocationID.x)
+        : gl_GlobalInvocationID.x;
+    if (r_idx >= u.counts_flags.x) return;
+    uint idx = r_idx;
+    if ((global_flags & 2048u) != 0u) {
+        // Tier 1c: Morton render_order packed right after [0..chunk_cnt-1] in binding 9 (<= 8 SSBOs mobile-safe!)
+        uint chunk_cnt = (u.counts_flags.x + 255u) >> 8u;
+        idx = chunk_list[chunk_cnt + r_idx];
+    }
+
+    uint st = state_obj[idx];
+    uint flags = st & 0xFFu;
+    // Bit 1 = DELETED, Bit 2 = HIDDEN
+    if ((flags & 6u) != 0u) return;
+
+    uint obj_id = (st >> 8u) & 0xFFFFu;
+    uint o_flag = get_obj_flag(obj_id);
+    if ((o_flag & 1u) == 0u) return; // Object hidden in scene graph
+
+    if ((global_flags & 256u) != 0u && (flags & 1u) == 0u) return; // Isolate selected
+
+    SplatBaseGeom g = geom[idx];
+    vec4 base_rgba = unpackUnorm4x8(g.rgba8);
+    float alpha = base_rgba.a * u.split_and_misc.y;
+    if (alpha < (1.0 / 255.0)) return;
+
+    vec3 world_pos = vec3(g.px, g.py, g.pz);
+    mat3 obj_rot_scale = mat3(1.0);
+    if ((o_flag & 2u) != 0u && obj_id < 64u) {
+        mat4 om = u.obj_mats[obj_id];
+        world_pos = (om * vec4(world_pos, 1.0)).xyz;
+        obj_rot_scale = mat3(om);
+    }
+
+    vec4 view_pos = u.view_mat * vec4(world_pos, 1.0);
+    // Right-handed camera looks down -Z
+    float vz = -view_pos.z;
+    bool is_ortho = (global_flags & 4u) != 0u;
+    float near_c = max(u.cam_pos_near.w, 0.02);
+    if (!is_ortho) {
+        if (vz <= near_c) return;
+        // Smooth near-plane fade prevents giant nearby wall/cloud splats from popping 100%->0% at lens!
+        alpha *= smoothstep(near_c, near_c * 2.5, vz);
+        if (alpha < (1.0 / 255.0)) return;
+    }
+
+    vec4 clip = u.proj_mat * view_pos;
+    if (abs(clip.w) < 1e-6) return;
+    vec3 ndc = clip.xyz / clip.w;
+    // Broad coarse reject only; exact oriented-quad bounding box frustum cull runs below!
+    if (ndc.x < -6.0 || ndc.x > 6.0 || ndc.y < -6.0 || ndc.y > 6.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return;
+    }
+
+    // Unpack scale (log scale) and unit quaternion
+    vec2 sxy = unpackHalf2x16(g.scale_xy_f16);
+    vec2 sz_qw = unpackHalf2x16(g.scale_z_qw_f16);
+    vec2 qxy = unpackHalf2x16(g.quat_xy_f16);
+    float qz = unpackHalf2x16(g.quat_z_shlabel).x;
+    uint sh_label = g.quat_z_shlabel >> 16u;
+
+    vec3 sc = exp(clamp(vec3(sxy.x, sxy.y, sz_qw.x), vec3(-16.0), vec3(8.0))) * u.depth_params.w;
+    vec4 q = vec4(qxy.x, qxy.y, qz, sz_qw.y);
+    float qlen = length(q);
+    q = (qlen > 1e-6) ? (q / qlen) : vec4(0.0, 0.0, 0.0, 1.0);
+
+    mat3 R = obj_rot_scale * quat_to_mat3(q);
+    mat3 M = mat3(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
+    mat3 Sigma3D = M * transpose(M);
+
+    // Project 3D covariance to 2D screen pixels via EWA Jacobian
+    mat3 W = mat3(u.view_mat);
+    float fx = u.viewport_info.z;
+    float fy = u.viewport_info.w;
+    mat3 J;
+    if (is_ortho) {
+        J = mat3(
+            vec3(fx, 0.0, 0.0),
+            vec3(0.0, fy, 0.0),
+            vec3(0.0, 0.0, 0.0)
+        );
+    } else {
+        float tz = max(vz, 0.05);
+        float lim_x = 1.3 * (u.viewport_info.x * 0.5 / max(fx, 1.0));
+        float lim_y = 1.3 * (u.viewport_info.y * 0.5 / max(fy, 1.0));
+        float tx = clamp(view_pos.x / tz, -lim_x, lim_x) * tz;
+        float ty = clamp(view_pos.y / tz, -lim_y, lim_y) * tz;
+        float inv_z = 1.0 / tz;
+        float inv_z2 = inv_z * inv_z;
+        J = mat3(
+            vec3(fx * inv_z, 0.0, 0.0),
+            vec3(0.0, fy * inv_z, 0.0),
+            vec3(fx * tx * inv_z2, fy * ty * inv_z2, 0.0)
+        );
+    }
+
+    mat3 T = J * W;
+    mat3 cov2d_m = T * Sigma3D * transpose(T);
+    float a0 = cov2d_m[0][0];
+    float b  = cov2d_m[0][1];
+    float c0 = cov2d_m[1][1];
+
+    // Standard 3DGS EWA low-pass dilation (+0.3 px^2, preserves full opacity of flat surface splats
+    // in standard Kerbl/Postshot/Brush/SOG assets without dimming oblique walls into ghosts!)
+    float a = a0 + 0.3;
+    float c = c0 + 0.3;
+    float det = a * c - b * b;
+    if (det <= 1e-6) return;
+
+    // Optional user-configured Min Splat Size uses a SMOOTH fade ramp (zero binary popping!)
+    if (u.depth_params.z > 0.0) {
+        float mid_raw = 0.5 * (a0 + c0);
+        float diff_raw = 0.5 * (a0 - c0);
+        float lam1_raw = mid_raw + sqrt(max(0.0, diff_raw * diff_raw + b * b));
+        float true_diameter_px = 4.0 * sqrt(max(lam1_raw, 0.0));
+        float sz_fade = smoothstep(u.depth_params.z * 0.45, u.depth_params.z * 1.15, true_diameter_px);
+        alpha *= sz_fade;
+        if (alpha < (1.0 / 255.0)) return;
+    }
+
+    // 2. Numerically stable eigenbasis (half_diff^2 + b^2 avoids catastrophic mid^2 - det cancellation
+    //    on thin anisotropic silhouette needles, eliminating close-up ray flashes!)
+    float mid = 0.5 * (a + c);
+    float half_diff = 0.5 * (a - c);
+    float disc = sqrt(half_diff * half_diff + b * b);
+    float lambda1 = mid + disc;
+    float lambda2 = mid - disc;
+    if (lambda2 <= 0.0) return;
+    vec2 e1 = (abs(b) > 1e-3) ? normalize(vec2(b, lambda1 - a))
+                              : ((a >= c) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    vec2 e2 = vec2(-e1.y, e1.x);
+
+    // 2b. Tier 2c: SuperSplat Conservative Temporal Hi-Z Occlusion Cull (runs BEFORE expensive SH1-3 & Color Grade!)
+    // Ported from PlayCanvas SuperSplat `projected-splat-projector-shader.ts` (MIT, Copyright PlayCanvas Ltd),
+    // adapted for Vulkan Reverse-Z (larger Z = closer; block stores MIN Reverse-Z = farthest solid core in 16x16).
+    if (u.prev_hiz_info.w > 0.5 && (global_flags & 128u) == 0u) {
+        vec4 prev_clip = u.prev_view_proj * vec4(world_pos, 1.0);
+        float prev_depth = -dot(u.prev_view_z_row, vec4(world_pos, 1.0));
+        if (prev_clip.w > 1e-5 && prev_depth > 0.05) {
+            float cur_rad = 2.8284 * sqrt(lambda1);
+            float prev_rad = cur_rad * (u.prev_hiz_info.z / max(fx, 1.0)) * (vz / max(prev_depth, 0.05));
+            float radius_px = max(cur_rad, prev_rad);
+            int gather = max(int(ceil(radius_px / 16.0)), 1);
+            if (gather <= 2) {
+                vec2 prev_ndc = prev_clip.xy / prev_clip.w;
+                vec2 prev_px = vec2(prev_ndc.x * 0.5 + 0.5, prev_ndc.y * u.prev_clip_z.w * 0.5 + 0.5) * u.prev_hiz_info.xy;
+                ivec2 blk = ivec2(floor(prev_px / 16.0));
+                ivec2 hiz_sz = textureSize(u_hiz_tex, 0);
+                if (blk.x >= gather && blk.y >= gather && blk.x < hiz_sz.x - gather && blk.y < hiz_sz.y - gather) {
+                    float farthest_rev_z = 1.0;
+                    for (int dy = -gather; dy <= gather; ++dy) {
+                        for (int dx = -gather; dx <= gather; ++dx) {
+                            farthest_rev_z = min(farthest_rev_z, texelFetch(u_hiz_tex, blk + ivec2(dx, dy), 0).r);
+                        }
+                    }
+                    // Conservative frontmost surface of this splat along previous view ray (3-sigma world bound)
+                    float world_r = 2.8284 * max(sc.x, max(sc.y, sc.z));
+                    float front_depth = prev_depth - world_r;
+                    if (front_depth > 0.05 && farthest_rev_z > 0.0) {
+                        // Reverse-Z: larger = closer. Strictly occluded only if front_rev_z < farthest_rev_z!
+                        float front_rev_z = clamp((-u.prev_clip_z.x * front_depth + u.prev_clip_z.y) / front_depth, 0.0, 1.0);
+                        if (front_rev_z + 1e-5 < farthest_rev_z) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Evaluate SH0-3 view-dependent color & Camera-Raw Grade BEFORE opacity-adaptive s_cut
+    vec3 color = base_rgba.rgb;
+    uint sh_deg = u.counts_flags.w & 0xFu;
+    uint sh_mode = (u.counts_flags.w >> 4u) & 0xFu;
+    uint stride_words = u.counts_flags.w >> 16u;
+    if (sh_deg > 0u && sh_mode != 0u) {
+        vec3 view_dir = normalize(world_pos - u.cam_pos_near.xyz);
+        if ((o_flag & 2u) != 0u && obj_id < 64u) {
+            view_dir = normalize(transpose(obj_rot_scale) * view_dir);
+        }
+        color = max(color + eval_sh_rest(idx, sh_label, view_dir, sh_deg, sh_mode, stride_words), vec3(0.0));
+    }
+
+    bool split_on = (global_flags & 64u) != 0u;
+    bool is_raw_side = split_on && (ndc.x < u.split_and_misc.x);
+    bool sel_scoped_grade = (global_flags & 4096u) != 0u;
+    bool in_grade_scope = sel_scoped_grade ? ((flags & 1u) != 0u) : ((o_flag & 4u) != 0u);
+    if ((global_flags & 16u) != 0u && !is_raw_side && in_grade_scope) {
+        vec4 graded = apply_color_grade(color, alpha);
+        color = graded.rgb;
+        alpha = graded.a;
+        if (alpha < (1.0 / 255.0)) return;
+    }
+
+    // 3b. Non-destructive 3DGS Heap Measurement Temporary View Override (1:1 V1.9 splat-shaders.js)
+    if (u.measure_viz_header.x != 0u) {
+        vec4 mv = apply_measure_viz_override(color, alpha, world_pos);
+        color = mv.rgb;
+        alpha = mv.a;
+        if (alpha < (1.0 / 255.0)) return;
+    }
+
+    // 4. PocketSplat opacity-adaptive support cutoff s_cut <= sqrt(8) sigma + capped oriented axes:
+    //    fragment UV always spans +-s_cut, so capped giant splats render SOFT compressed Gaussians
+    //    instead of razor-straight box cuts, while faint splats cut overdraw 2x-4x!
+    const float kExp4 = 0.0183156393; // e^-4
+    float s_cut = sqrt(max(-2.0 * log(kExp4 + (1.0 - kExp4) / (255.0 * alpha)), 0.0));
+    if ((global_flags & 128u) != 0u) {
+        // SuperSplat Rings mode: expand to full sqrt(8)*sigma footprint so boundary rings reveal true Gaussian extent
+        s_cut = 2.8284271;
+    }
+    float ext1 = min(s_cut * sqrt(lambda1), 2048.0);
+    float ext2 = min(s_cut * sqrt(lambda2), 2048.0);
+    if (max(ext1, ext2) < 0.5) return;
+
+    vec2 axis1 = e1 * ext1;
+    vec2 axis2 = e2 * ext2;
+    vec2 half_bb_px = abs(axis1) + abs(axis2);
+    vec2 half_bb_ndc = vec2(half_bb_px.x * 2.0 / max(u.viewport_info.x, 1.0),
+                            half_bb_px.y * 2.0 / max(u.viewport_info.y, 1.0));
+    if (ndc.x + half_bb_ndc.x < -1.0 || ndc.x - half_bb_ndc.x > 1.0 ||
+        ndc.y + half_bb_ndc.y < -1.0 || ndc.y - half_bb_ndc.y > 1.0) {
+        return;
+    }
+
+    // Acquire compact output slot
+    uint vis_id = atomicAdd(counters.visible_count, 1u);
+    if (vis_id >= u.counts_flags.y) return;
+
+    // STAGE_PROFILE approximate lighting blend modulation (compile-time specialized out in EDIT_PROFILE!)
+    if (kProfileMode == 1 && (global_flags & 512u) != 0u) {
+        float blend = clamp(u.stage_light_dir.w, 0.0, 1.0);
+        color = mix(color, color * u.stage_light_col.rgb * u.stage_light_col.w, blend);
+    }
+
+    uint vflags = 0u;
+    if ((flags & 1u) != 0u && (global_flags & 8u) != 0u) {
+        vflags |= 1u;
+    }
+    if ((global_flags & 32u) != 0u && u.csg_header.z != 0u) {
+        if (eval_csg_world(world_pos)) {
+            vflags |= 2u;
+        }
+    }
+    if ((global_flags & 128u) != 0u) {
+        vflags |= 4u; // Rings display mode
+    }
+
+    ProjectedSplat32 out_s;
+    out_s.ndc_x = ndc.x;
+    out_s.ndc_y = ndc.y;
+    out_s.ndc_z = ndc.z;
+    out_s.axis1_f16 = packHalf2x16(axis1);
+    out_s.axis2_f16 = packHalf2x16(axis2);
+    out_s.col_rg_f16 = packHalf2x16(color.rg);
+    out_s.col_ba_f16 = packHalf2x16(vec2(color.b, alpha));
+    out_s.src_and_flags = (idx & 0x0FFFFFFFu) | ((vflags & 0xFu) << 28u);
+    projected[vis_id] = out_s;
+
+    // Generate Back-to-Front sort key:
+    // Radial mode uses Euclidean distance from camera (eliminates head-turn popping);
+    // Planar mode uses view-space depth vz.
+    float sort_dist = ((global_flags & 1u) != 0u) ? length(view_pos.xyz) : max(vz, 0.001);
+    uint key;
+    if ((global_flags & 2u) != 0u) {
+        // 32-bit exact float order-preserving key (golden quality reference)
+        key = 0xFFFFFFFFu - floatBitsToUint(max(sort_dist, 1e-6));
+    } else {
+        // Range-normalized 16-bit logarithmic depth quantization (~0.045 mm step at 0.3m!)
+        float ln_d = log(max(sort_dist, 1e-4));
+        float norm = clamp((ln_d - u.depth_params.x) * u.depth_params.y, 0.0, 1.0);
+        key = 65535u - uint(round(norm * 65535.0));
+    }
+    sort_keys[vis_id] = key;
+    sort_vals[vis_id] = vis_id;
+}

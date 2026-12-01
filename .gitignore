@@ -1,11 +1,65 @@
-node_modules/
-.cache/
-dist/
-test-results/
-*.log
+# ==============================================================================
+# Splat Convert Studio V2.0 — .gitignore
+# 策略：仅追踪纯源码、着色器、轻量界面资源、测试脚本与设计文档（约 3–4 MB）
+# 所有编译产物、第三方 SDK、测试大素材、离线 AI 权重、参考源码包与发布成品均不入库
+# ==============================================================================
+
+# 1. 大体积本地中文功能目录（绝不入 Git 历史）
+/03_发布成品/
+/04_测试素材/
+/05_离线AI模型/
+/06_开源参考源码/
+/07_临时中转区/
+
+# 2. 第三方本地依赖、构建目录与运行时缓存
+01_开发主工程/splat-convert-v2/third_party/
+01_开发主工程/splat-convert-v2/data/
+01_开发主工程/splat-convert-v2/tests/
+01_开发主工程/splat-convert-v2/gdext/build*/
+01_开发主工程/splat-convert-v2/gdext/out/
+01_开发主工程/splat-convert-v2/project/.godot/
+01_开发主工程/splat-convert-v2/project/bin/
+
+# 3. 编译产物、二进制与大型 3D 资产后缀防误入
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.obj
+*.exp
+*.so
+*.dylib
+*.a
+*.onnx
+*.pck
+*.apk
+*.aab
+*.keystore
+*.jks
+*.sog
+*.ply
+*.spz
+*.splat
+*.ksplat
+*.glb
+*.gltf
+*.ktx2
+*.hdr
+*.exr
+*.mp4
+*.mov
+*.zip
+*.7z
+*.tar.gz
+
+# 4. 操作系统与编辑器临时文件
 .DS_Store
 Thumbs.db
-*.pfx
-*.p12
-.env
-.env.*
+desktop.ini
+*.log
+*.tmp
+*.bak
+*.swp
+.vscode/
+.idea/

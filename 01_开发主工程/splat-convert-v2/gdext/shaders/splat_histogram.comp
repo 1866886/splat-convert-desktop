@@ -1,0 +1,315 @@
+#version 460
+// Splat Convert V2.0 — Full-Cloud 100% GPU RGB + Luminance Histogram
+// Inspired by PlayCanvas SuperSplat `calc-histogram.ts` (MIT, Copyright PlayCanvas Ltd),
+// adapted for Vulkan Compute with workgroup shared-memory privatization (4 KB LDS, <= 256 bins)
+// and full Camera-Raw Color Grade + 3D LUT parity with splat_preprocess.comp.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct SplatBaseGeom {
+    float px;
+    float py;
+    float pz;
+    uint rgba8;
+    uint scale_xy_f16;
+    uint scale_z_qw_f16;
+    uint quat_xy_f16;
+    uint quat_z_shlabel;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseGeomBuf { SplatBaseGeom geom[]; };
+layout(std430, set = 0, binding = 1) readonly buffer StateObjBuf { uint state_obj[]; };
+layout(std430, set = 0, binding = 2) buffer HistOutBuf {
+    // [0..255] = R, [256..511] = G, [512..767] = B, [768..1023] = Luma,
+    // [1024] = sampled, [1025] = clip_hi, [1026] = clip_lo, [1027] = reserved
+    uint hist_data[];
+};
+
+// Reuses FrameParamsUBO for all Camera-Raw Color Grade uniforms!
+layout(std140, set = 0, binding = 3) uniform FrameParams {
+    mat4 view_mat;
+    mat4 proj_mat;
+    vec4 cam_pos_near;
+    vec4 viewport_info;
+    vec4 depth_params;
+    uvec4 counts_flags;
+    vec4 split_and_misc;
+
+    vec4 cg_levels;
+    vec4 cg_out_light;
+    vec4 cg_tones;
+    vec4 cg_color;
+    vec4 cg_tint_lut;
+    vec4 cg_hsl_h0;
+    vec4 cg_hsl_h1;
+    vec4 cg_hsl_s0;
+    vec4 cg_hsl_s1;
+    vec4 cg_hsl_l0;
+    vec4 cg_hsl_l1;
+    vec4 cg_pc_target;
+    vec4 cg_pc_params;
+    vec4 cg_pc_light;
+    uvec4 cg_curve_lut[64];
+
+    vec4 stage_light_dir;
+    vec4 stage_light_col;
+
+    mat4 obj_mats[64];
+    uvec4 obj_flags[16];
+} u;
+
+layout(set = 0, binding = 4) uniform sampler2D u_lut_tex;
+
+layout(std140, set = 0, binding = 5) uniform HistParamsUBO {
+    uvec4 hparams; // x = total_splats, y = bins (16..256), z = has_sel_filter (0/1), w = grade_enabled (0/1)
+};
+
+shared uint s_r[256];
+shared uint s_g[256];
+shared uint s_b[256];
+shared uint s_l[256];
+shared uint s_meta[4];
+
+vec3 rgb2hsl(vec3 c) {
+    float maxc = max(c.r, max(c.g, c.b));
+    float minc = min(c.r, min(c.g, c.b));
+    float l = 0.5 * (maxc + minc);
+    float d = maxc - minc;
+    float h = 0.0, s = 0.0;
+    if (d > 1e-6) {
+        s = (l < 0.5) ? (d / (maxc + minc)) : (d / (2.0 - maxc - minc));
+        if (maxc == c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+        else if (maxc == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+        h *= 0.16666667;
+    }
+    return vec3(h, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+    if (t < 0.0) t += 1.0;
+    if (t > 1.0) t -= 1.0;
+    if (t < 0.16666667) return p + (q - p) * 6.0 * t;
+    if (t < 0.5) return q;
+    if (t < 0.66666667) return p + (q - p) * (0.66666667 - t) * 6.0;
+    return p;
+}
+
+vec3 hsl2rgb(vec3 hsl) {
+    if (hsl.y < 1e-6) return vec3(hsl.z);
+    float q = (hsl.z < 0.5) ? (hsl.z * (1.0 + hsl.y)) : (hsl.z + hsl.y - hsl.z * hsl.y);
+    float p = 2.0 * hsl.z - q;
+    return vec3(
+        hue2rgb(p, q, hsl.x + 0.33333333),
+        hue2rgb(p, q, hsl.x),
+        hue2rgb(p, q, hsl.x - 0.33333333)
+    );
+}
+
+vec3 sample_lut_16(vec3 c) {
+    vec3 sc = clamp(c, 0.0, 1.0) * 15.0;
+    float b0 = floor(sc.b);
+    float b1 = min(15.0, b0 + 1.0);
+    float fb = sc.b - b0;
+    float u0 = (b0 * 16.0 + sc.r + 0.5) / 256.0;
+    float u1 = (b1 * 16.0 + sc.r + 0.5) / 256.0;
+    float v  = (sc.g + 0.5) / 16.0;
+    vec3 c0 = textureLod(u_lut_tex, vec2(u0, v), 0.0).rgb;
+    vec3 c1 = textureLod(u_lut_tex, vec2(u1, v), 0.0).rgb;
+    return mix(c0, c1, fb);
+}
+
+vec4 fetch_curve_entry(uint idx) {
+    uint w = u.cg_curve_lut[idx >> 2u][idx & 3u];
+    return unpackUnorm4x8(w);
+}
+
+vec3 apply_tone_curve(vec3 c) {
+    vec3 f = clamp(c, 0.0, 1.0) * 255.0;
+    uvec3 i0 = uvec3(floor(f));
+    uvec3 i1 = min(uvec3(255u), i0 + uvec3(1u));
+    vec3 t = f - vec3(i0);
+    float rr = mix(fetch_curve_entry(i0.r).g, fetch_curve_entry(i1.r).g, t.r);
+    float gg = mix(fetch_curve_entry(i0.g).b, fetch_curve_entry(i1.g).b, t.g);
+    float bb = mix(fetch_curve_entry(i0.b).a, fetch_curve_entry(i1.b).a, t.b);
+
+    vec3 fm = clamp(vec3(rr, gg, bb), 0.0, 1.0) * 255.0;
+    uvec3 m0 = uvec3(floor(fm));
+    uvec3 m1 = min(uvec3(255u), m0 + uvec3(1u));
+    vec3 tm = fm - vec3(m0);
+    return vec3(
+        mix(fetch_curve_entry(m0.r).r, fetch_curve_entry(m1.r).r, tm.r),
+        mix(fetch_curve_entry(m0.g).r, fetch_curve_entry(m1.g).r, tm.g),
+        mix(fetch_curve_entry(m0.b).r, fetch_curve_entry(m1.b).r, tm.b)
+    );
+}
+
+vec3 apply_color_grade_rgb(vec3 rgb) {
+    float expGain = exp2(u.cg_levels.w);
+    float bp = u.cg_levels.x;
+    float wp = u.cg_levels.y;
+    float invSpan = 1.0 / max(0.001, wp - bp);
+    float temp = u.cg_color.x;
+    float ts = u.cg_color.y;
+
+    vec3 tint = u.cg_tint_lut.xyz * vec3(1.0 + ts * 0.22, 1.0 - ts * 0.45, 1.0 + ts * 0.22);
+    vec3 scaleRgb = vec3(expGain * invSpan) * tint * vec3(1.0 + temp, 1.0, 1.0 - temp);
+
+    vec3 c = (rgb - vec3(bp)) * scaleRgb + vec3(u.cg_pc_light.y);
+    c = (c - vec3(0.5)) * u.cg_out_light.z + vec3(0.5);
+
+    if (dot(abs(u.cg_tones), vec4(1.0)) > 1e-4) {
+        float lum = clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        float invL = 1.0 - lum;
+        float shW = invL * invL;
+        float hiW = lum * lum;
+        float delta = u.cg_tones.y * 0.34 * shW
+                    + u.cg_tones.x * 0.34 * hiW
+                    + u.cg_tones.w * 0.28 * (shW * invL)
+                    + u.cg_tones.z * 0.28 * (hiW * lum);
+        c += vec3(delta);
+    }
+
+    if (abs(u.cg_color.z) > 1e-4) {
+        float curSat = clamp(max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)), 0.0, 1.0);
+        float greyV = dot(c, vec3(0.299, 0.587, 0.114));
+        float vibGain = 1.0 + u.cg_color.z * (1.0 - curSat) * 0.85;
+        c = mix(vec3(greyV), c, vibGain);
+    }
+
+    float grey = dot(c, vec3(0.299, 0.587, 0.114));
+    c = clamp(mix(vec3(grey), c, u.cg_color.w), 0.0, 1.0);
+
+    if (abs(u.cg_levels.z - 1.0) > 1e-3) {
+        c = pow(max(c, vec3(1e-4)), vec3(1.0 / max(0.1, u.cg_levels.z)));
+    }
+
+    if (u.cg_pc_light.w > 0.5) {
+        c = apply_tone_curve(c);
+    }
+
+    float hslSum = dot(abs(u.cg_hsl_h0), vec4(1.0)) + dot(abs(u.cg_hsl_h1), vec4(1.0))
+                 + dot(abs(u.cg_hsl_s0), vec4(1.0)) + dot(abs(u.cg_hsl_s1), vec4(1.0))
+                 + dot(abs(u.cg_hsl_l0), vec4(1.0)) + dot(abs(u.cg_hsl_l1), vec4(1.0));
+    if (hslSum > 1e-4) {
+        const float centers[8] = float[8](0.0, 30.0/360.0, 60.0/360.0, 120.0/360.0, 165.0/360.0, 220.0/360.0, 275.0/360.0, 315.0/360.0);
+        const float hwidths[8] = float[8](20.0/360.0, 20.0/360.0, 20.0/360.0, 25.0/360.0, 20.0/360.0, 25.0/360.0, 20.0/360.0, 20.0/360.0);
+        vec3 hsl = rgb2hsl(c);
+        float tw = 0.0, sh = 0.0, ss = 0.0, sl = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            float d = abs(hsl.x - centers[i]);
+            d = min(d, 1.0 - d);
+            float hw = hwidths[i];
+            if (d < hw) {
+                float t = 1.0 - d / hw;
+                float w = t * t * (3.0 - 2.0 * t);
+                tw += w;
+                float hh = (i < 4) ? u.cg_hsl_h0[i] : u.cg_hsl_h1[i - 4];
+                float hs = (i < 4) ? u.cg_hsl_s0[i] : u.cg_hsl_s1[i - 4];
+                float hl = (i < 4) ? u.cg_hsl_l0[i] : u.cg_hsl_l1[i - 4];
+                sh += w * hh; ss += w * hs; sl += w * hl;
+            }
+        }
+        if (tw > 1e-4) {
+            float invW = 1.0 / tw;
+            c = hsl2rgb(vec3(fract(hsl.x + sh * invW), clamp(hsl.y + ss * invW, 0.0, 1.0), clamp(hsl.z + sl * invW, 0.0, 1.0)));
+        }
+    }
+
+    if (u.cg_pc_target.w > 0.5) {
+        vec3 hsl = rgb2hsl(c);
+        float dh = abs(hsl.x - u.cg_pc_target.x);
+        dh = min(dh, 1.0 - dh);
+        float hw = max(0.015, u.cg_pc_params.x * 0.36);
+        float wh = smoothstep(0.0, 1.0, 1.0 - dh / hw);
+        float satTol = 0.14 + u.cg_pc_params.y * 0.86;
+        float ds = abs(hsl.y - u.cg_pc_target.y);
+        float ws = smoothstep(0.0, 1.0, 1.0 - max(0.0, ds - satTol * 0.32) / (satTol * 0.68 + 1e-4));
+        float lumTol = 0.18 + u.cg_pc_params.y * 0.82;
+        float dl = abs(hsl.z - u.cg_pc_target.z);
+        float wl = smoothstep(0.0, 1.0, 1.0 - max(0.0, dl - lumTol * 0.32) / (lumTol * 0.68 + 1e-4));
+        float wpc = wh * ws * wl;
+        if (u.cg_pc_target.w > 1.5) {
+            float lumVis = dot(c, vec3(0.299, 0.587, 0.114)) * 0.45;
+            c = mix(vec3(lumVis), c, wpc);
+        } else if (wpc > 1e-4) {
+            c = hsl2rgb(vec3(
+                fract(hsl.x + u.cg_pc_params.z * wpc),
+                clamp(hsl.y + u.cg_pc_params.w * wpc, 0.0, 1.0),
+                clamp(hsl.z + u.cg_pc_light.x * wpc, 0.0, 1.0)
+            ));
+        }
+    }
+
+    if (u.cg_tint_lut.w > 1e-4) {
+        c = mix(c, sample_lut_16(c), clamp(u.cg_tint_lut.w, 0.0, 1.0));
+    }
+
+    if (abs(u.cg_out_light.x) > 1e-4 || abs(u.cg_out_light.y - 1.0) > 1e-4) {
+        c = vec3(u.cg_out_light.x) + clamp(c, 0.0, 1.0) * (u.cg_out_light.y - u.cg_out_light.x);
+    }
+
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint bins = clamp(hparams.y, 16u, 256u);
+
+    s_r[lid] = 0u;
+    s_g[lid] = 0u;
+    s_b[lid] = 0u;
+    s_l[lid] = 0u;
+    if (lid < 4u) s_meta[lid] = 0u;
+    barrier();
+
+    // Grid-stride loop keeps workgroup count capped at <= 4096 (minimizes global atomic traffic!)
+    uint total = hparams.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    float fbins = float(bins);
+    int max_b = int(bins) - 1;
+
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+        uint st = state_obj[idx];
+        uint flags = st & 0xFFu;
+        if ((flags & 6u) != 0u) continue; // DELETED or HIDDEN
+        uint obj_id = min((st >> 8u) & 0xFFFFu, 63u);
+        uint o_flag = u.obj_flags[obj_id >> 2u][obj_id & 3u];
+        if ((o_flag & 1u) == 0u) continue; // Hidden Scene Object
+        if (hparams.z != 0u) {
+            if ((flags & 1u) == 0u) continue; // Selection-scoped
+        } else {
+            if ((o_flag & 4u) == 0u) continue; // Object-scoped
+        }
+
+        vec3 rgb = unpackUnorm4x8(geom[idx].rgba8).rgb;
+        if (hparams.w != 0u) {
+            rgb = apply_color_grade_rgb(rgb);
+        }
+
+        atomicAdd(s_meta[0], 1u);
+        if (rgb.r >= 0.99 || rgb.g >= 0.99 || rgb.b >= 0.99) atomicAdd(s_meta[1], 1u);
+        if (rgb.r <= 0.01 && rgb.g <= 0.01 && rgb.b <= 0.01) atomicAdd(s_meta[2], 1u);
+
+        float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
+        int br = clamp(int(rgb.r * fbins), 0, max_b);
+        int bg = clamp(int(rgb.g * fbins), 0, max_b);
+        int bb = clamp(int(rgb.b * fbins), 0, max_b);
+        int bl = clamp(int(lum   * fbins), 0, max_b);
+        atomicAdd(s_r[br], 1u);
+        atomicAdd(s_g[bg], 1u);
+        atomicAdd(s_b[bb], 1u);
+        atomicAdd(s_l[bl], 1u);
+    }
+    barrier();
+
+    if (lid < bins) {
+        if (s_r[lid] != 0u) atomicAdd(hist_data[lid], s_r[lid]);
+        if (s_g[lid] != 0u) atomicAdd(hist_data[256u + lid], s_g[lid]);
+        if (s_b[lid] != 0u) atomicAdd(hist_data[512u + lid], s_b[lid]);
+        if (s_l[lid] != 0u) atomicAdd(hist_data[768u + lid], s_l[lid]);
+    }
+    if (lid < 3u && s_meta[lid] != 0u) {
+        atomicAdd(hist_data[1024u + lid], s_meta[lid]);
+    }
+}

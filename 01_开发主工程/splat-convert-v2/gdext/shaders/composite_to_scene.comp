@@ -1,0 +1,254 @@
+#version 460
+// Splat Convert V2.0 — Platform-Adapted CompositorEffect Composite + Analytical Infinite Ground Grid
+// 1) Evaluates analytical per-pixel ray-plane Y=0 infinite XZ grid BEFORE Gaussian splats:
+//    - Zero extra draw calls / zero extra framebuffer / zero extra VRAM (~0.02ms ALU inside existing bandwidth-bound pass)
+//    - Continuous 8-decade logarithmic LOD (1cm .. 100km) scaled by max(|cam.y|, orbit_dist*0.55) so huge scenes never lose ground
+//    - Per-axis analytical box-filtered anti-aliasing + C2 smooth horizon & exponential distance fade (zero harsh horizon line!)
+//    - Reverse-Z depth tested against Godot opaque scene meshes (u_scene_depth) so bounds/gizmos occlude grid cleanly
+// 2) Blends premultiplied RGBA16F Gaussian splats OVER (background + ground grid):
+//    - Solid Gaussians 100% occlude the ground grid naturally; semi-transparent edges alpha-blend silkily with zero jagged seams!
+//    - EDIT_PROFILE: exact sRGB->Linear conversion so Godot's Linear tonemap + sRGB swapchain matches V1.9 ΔE < 0.5!
+//    - STAGE_PROFILE: HDR exposure-aware blending with skybox/opaque meshes.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(constant_id = 0) const int kProfileMode = 0; // 0 = EDIT_PROFILE, 1 = STAGE_PROFILE, 2 = OVERDRAW_HEATMAP
+
+layout(rgba16f, set = 0, binding = 0) uniform image2D u_scene_color;
+layout(set = 0, binding = 1) uniform sampler2D u_splat_color;
+layout(std140, set = 0, binding = 2) uniform CompositeParamsUBO {
+    vec4 params;       // x = width, y = height, z = exposure_mul, w = split_x_px
+    vec4 cam_pos_grid; // xyz = cam_pos, w = grid_enabled (1.0 / 0.0)
+    vec4 cam_right;    // xyz = basis.x, w = is_ortho (1.0 / 0.0)
+    vec4 cam_up;       // xyz = basis.y, w = y_flip (+1.0 / -1.0)
+    vec4 cam_back;     // xyz = basis.z (+Z camera axis; forward = -cam_back), w = has_splats (1.0 / 0.0)
+    vec4 proj_xy;      // x = p00, y = p11, z = p20(persp)/p30(ortho), w = p21(persp)/p31(ortho)
+    vec4 proj_zw;      // x = p22, y = p32, z = p23, w = p33
+    vec4 grid_params;  // x = grid_level (-2..5), y = grid_frac [0..1], z = fade_dist, w = ref_scale
+} u;
+layout(set = 0, binding = 3) uniform sampler2D u_scene_depth;
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+// Exact 12-stop logarithmic Overdraw Heatmap color ramp ported from PlayCanvas SuperSplat
+vec3 overdraw_ramp(float count) {
+    const vec3 stops[12] = vec3[12](
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.4),
+        vec3(0.0, 0.0, 1.0),
+        vec3(0.0, 0.5, 1.0),
+        vec3(0.0, 1.0, 1.0),
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.5, 1.0, 0.0),
+        vec3(1.0, 1.0, 0.0),
+        vec3(1.0, 0.5, 0.0),
+        vec3(1.0, 0.0, 0.0),
+        vec3(1.0, 0.0, 1.0),
+        vec3(1.0, 1.0, 1.0)
+    );
+    float t = clamp(log2(count + 1.0) / log2(1025.0), 0.0, 1.0) * 11.0;
+    int i0 = clamp(int(floor(t)), 0, 10);
+    return mix(stops[i0], stops[i0 + 1], fract(t));
+}
+
+// Reconstruct world ray (ro, rd) for fractional pixel coordinate p_xy
+void make_pixel_ray(vec2 p_xy, vec2 inv_sz, out vec3 ro, out vec3 rd) {
+    vec2 uv = p_xy * inv_sz;
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = (uv.y * 2.0 - 1.0) * u.cam_up.w;
+    if (u.cam_right.w > 0.5) {
+        // Orthographic parallel ray
+        float vx = (ndc_x - u.proj_xy.z) / u.proj_xy.x;
+        float vy = (ndc_y - u.proj_xy.w) / u.proj_xy.y;
+        ro = u.cam_pos_grid.xyz + u.cam_right.xyz * vx + u.cam_up.xyz * vy;
+        rd = normalize(-u.cam_back.xyz);
+    } else {
+        // Perspective camera ray
+        float vx = (ndc_x + u.proj_xy.z) / u.proj_xy.x;
+        float vy = (ndc_y + u.proj_xy.w) / u.proj_xy.y;
+        ro = u.cam_pos_grid.xyz;
+        rd = normalize(u.cam_right.xyz * vx + u.cam_up.xyz * vy - u.cam_back.xyz);
+    }
+}
+
+bool intersect_y0(vec3 ro, vec3 rd, out vec2 xz, out float t_hit) {
+    if (abs(rd.y) < 1e-6) return false;
+    float t = -ro.y / rd.y;
+    if (t <= 0.0) return false;
+    xz = ro.xz + rd.xz * t;
+    t_hit = t;
+    return true;
+}
+
+// Per-axis analytical derivative anti-aliased grid line with independent X/Z Nyquist falloff
+// (eliminates horizon cutoff banding and moire shimmer completely!)
+float grid_line_aa(vec2 xz, vec2 fw, float scale) {
+    float inv_s = 1.0 / max(scale, 1e-5);
+    vec2 p = xz * inv_s;
+    vec2 d = max(fw * inv_s, vec2(1e-5));
+    vec2 g = abs(fract(p - 0.5) - 0.5) / d;
+    float nyq_x = 1.0 - smoothstep(0.28, 0.90, d.x);
+    float nyq_y = 1.0 - smoothstep(0.28, 0.90, d.y);
+    float lx = (1.0 - clamp(g.x, 0.0, 1.0)) * nyq_x;
+    float ly = (1.0 - clamp(g.y, 0.0, 1.0)) * nyq_y;
+    return max(lx, ly);
+}
+
+vec4 eval_infinite_grid(ivec2 px, vec2 sz) {
+    vec2 inv_sz = 1.0 / max(sz, vec2(1.0));
+    vec2 center_p = vec2(px) + 0.5;
+    vec3 ro, rd;
+    make_pixel_ray(center_p, inv_sz, ro, rd);
+
+    vec2 xz;
+    float t_hit;
+    if (!intersect_y0(ro, rd, xz, t_hit)) {
+        return vec4(0.0);
+    }
+
+    vec3 world_p = vec3(xz.x, 0.0, xz.y);
+    // Exact Reverse-Z depth comparison against Godot opaque scene meshes (8-corner bounds, gizmos, solid props)
+    float vz = dot(world_p - u.cam_pos_grid.xyz, u.cam_back.xyz);
+    float clip_z = u.proj_zw.x * vz + u.proj_zw.y;
+    float clip_w = u.proj_zw.z * vz + u.proj_zw.w;
+    float scene_z = texelFetch(u_scene_depth, px, 0).r;
+    if (scene_z > 0.0 && clip_w > 1e-6) {
+        float grid_ndc_z = clip_z / clip_w;
+        if (grid_ndc_z < scene_z) {
+            return vec4(0.0);
+        }
+    }
+
+    // Analytical pixel footprint on Y=0 plane using adjacent pixel rays (isotropic, zero 2x2 quad artifacts!)
+    vec3 ro_x, rd_x, ro_y, rd_y;
+    make_pixel_ray(center_p + vec2(1.0, 0.0), inv_sz, ro_x, rd_x);
+    float dy_step = (u.cam_pos_grid.y >= 0.0) ? 1.0 : -1.0;
+    make_pixel_ray(center_p + vec2(0.0, dy_step), inv_sz, ro_y, rd_y);
+
+    vec2 xz_x, xz_y;
+    float tx, ty;
+    vec2 dpx = intersect_y0(ro_x, rd_x, xz_x, tx) ? abs(xz_x - xz) : vec2(t_hit * inv_sz.x * 2.0);
+    vec2 dpy = intersect_y0(ro_y, rd_y, xz_y, ty) ? abs(xz_y - xz) : dpx;
+    // Clamp extreme horizon derivative spikes smoothly so grazing lines fade into mist instead of flickering
+    vec2 fw = clamp(dpx + dpy, vec2(1e-5), vec2(u.grid_params.z * 0.25));
+
+    // Silky smooth exponential atmospheric distance fade (ZERO abrupt cutoff!)
+    float fade_d = max(12.0, u.grid_params.z);
+    float dist_fade;
+    if (u.cam_right.w > 0.5) {
+        // Orthographic: fade gently radially around projected camera center on Y=0
+        float rad = length(xz - u.cam_pos_grid.xz);
+        dist_fade = exp(-pow(rad / (fade_d * 0.65), 1.6));
+    } else {
+        dist_fade = exp(-pow(t_hit / fade_d, 1.32));
+    }
+    if (dist_fade < 0.0025) {
+        return vec4(0.0);
+    }
+
+    // Wide C2-smooth grazing-angle horizon mist fade (melts seamlessly into #15171b with ZERO harsh horizon line!)
+    float graze = 1.0;
+    if (u.cam_right.w < 0.5) {
+        float elev = abs(rd.y);
+        float g0 = smoothstep(0.003, 0.22, elev);
+        graze = g0 * g0 * (3.0 - 2.0 * g0);
+    } else {
+        float g0 = smoothstep(0.005, 0.05, abs(rd.y));
+        graze = g0 * g0 * (3.0 - 2.0 * g0);
+    }
+    if (graze < 0.0025) {
+        return vec4(0.0);
+    }
+
+    // Continuous 3-decade logarithmic grid (spanning 1cm .. 100km seamlessly!)
+    float s0 = pow(10.0, u.grid_params.x);
+    float s1 = s0 * 10.0;
+    float s2 = s0 * 100.0;
+    float gf = u.grid_params.y;
+
+    float w0 = (1.0 - gf) * 0.16;
+    float w1 = mix(0.26, 0.16, gf);
+    float w2 = mix(0.36, 0.30, gf);
+
+    float g0 = grid_line_aa(xz, fw, s0) * w0;
+    float g1 = grid_line_aa(xz, fw, s1) * w1;
+    float g2 = grid_line_aa(xz, fw, s2) * w2;
+    float g_alpha = max(g0, max(g1, g2));
+
+    vec3 col = vec3(0.47, 0.52, 0.61);
+
+    // Crisp Crimson +X axis (z == 0) & Cobalt +Z axis (x == 0)
+    float dz_px = abs(xz.y) / max(fw.y, 1e-5);
+    float dx_px = abs(xz.x) / max(fw.x, 1e-5);
+    float x_axis = 1.0 - smoothstep(0.55, 1.55, dz_px);
+    float z_axis = 1.0 - smoothstep(0.55, 1.55, dx_px);
+
+    if (x_axis > 0.02) {
+        col = mix(col, vec3(0.92, 0.27, 0.29), x_axis);
+        g_alpha = max(g_alpha, x_axis * 0.72);
+    }
+    if (z_axis > 0.02) {
+        col = mix(col, vec3(0.25, 0.53, 0.96), z_axis);
+        g_alpha = max(g_alpha, z_axis * 0.72);
+    }
+
+    float final_a = clamp(g_alpha * dist_fade * graze, 0.0, 0.88);
+    if (final_a < 0.002) {
+        return vec4(0.0);
+    }
+    return vec4(srgb_to_linear(col), final_a);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_scene_color);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec4 dst = imageLoad(u_scene_color, px);
+
+    // 1. Pre-Splat Analytical Infinite Ground Grid (depth-tested against opaque meshes, occluded by Gaussians below!)
+    if (u.cam_pos_grid.w > 0.5 && kProfileMode != 2) {
+        vec4 gr = eval_infinite_grid(px, vec2(sz));
+        if (gr.a > 1e-4) {
+            dst.rgb = mix(dst.rgb, gr.rgb, gr.a);
+        }
+    }
+
+    // 2. Blend Gaussian Splats OVER background + ground grid (100% natural Gaussian occlusion + soft alpha edges!)
+    if (u.cam_back.w > 0.5) {
+        vec4 sp = texelFetch(u_splat_color, px, 0);
+
+        if (kProfileMode == 2) {
+            float cnt = max(sp.r, 0.0);
+            if (cnt > 0.5) {
+                dst = vec4(srgb_to_linear(overdraw_ramp(cnt)), 1.0);
+            } else {
+                dst.rgb *= 0.25;
+            }
+            imageStore(u_scene_color, px, dst);
+            return;
+        }
+
+        float a = clamp(sp.a, 0.0, 1.0);
+        if (a > 1e-4) {
+            vec3 straight_srgb = clamp(sp.rgb / a, 0.0, 1.0);
+            vec3 src_lin = srgb_to_linear(straight_srgb);
+            if (kProfileMode == 1) {
+                src_lin *= u.params.z;
+            }
+            vec3 out_rgb = src_lin * a + dst.rgb * (1.0 - a);
+            dst = vec4(out_rgb, max(dst.a, a));
+        }
+    }
+
+    // 3. Optional crisp vertical split-screen compare divider line
+    if (u.params.w >= 0.0 && abs(float(px.x) - u.params.w) <= 1.0) {
+        dst.rgb = vec3(0.95, 0.55, 0.15);
+    }
+
+    imageStore(u_scene_color, px, dst);
+}

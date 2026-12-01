@@ -1,0 +1,56 @@
+#version 460
+// Ported from PocketSplat (https://github.com/Artemarius/pocketsplat) — MIT License
+// Copyright (c) 2026 Artem Shamsuarov
+// Adapted for Splat Convert Studio V2.0 (empty-frame guard).
+//
+// Pass 2: 8-bit Radix Sort Spine (256 workgroups, one workgroup per digit row)
+// Replaces single-workgroup serialized scan; zero cross-workgroup sync (mobile-safe).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Histograms { uint histograms[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SortArgs {
+    uint sort_count;
+    uint num_blocks;
+};
+layout(std430, set = 0, binding = 2) writeonly buffer DigitTotals { uint digit_totals[]; };
+
+shared uint s_scan[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint digit = gl_WorkGroupID.x;
+    if (num_blocks == 0u) {
+        if (lid == 255u) digit_totals[digit] = 0u;
+        return;
+    }
+
+    uint row = digit * num_blocks;
+    uint per_thread = (num_blocks + 255u) / 256u;
+    uint begin = min(lid * per_thread, num_blocks);
+    uint end = min(begin + per_thread, num_blocks);
+    uint run_sum = 0u;
+    for (uint b = begin; b < end; ++b) {
+        run_sum += histograms[row + b];
+    }
+
+    // Hillis-Steele inclusive scan in shared memory
+    s_scan[lid] = run_sum;
+    barrier();
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        uint addend = (lid >= offset) ? s_scan[lid - offset] : 0u;
+        barrier();
+        s_scan[lid] += addend;
+        barrier();
+    }
+
+    uint running = s_scan[lid] - run_sum;
+    for (uint b = begin; b < end; ++b) {
+        uint count = histograms[row + b];
+        histograms[row + b] = running;
+        running += count;
+    }
+    if (lid == 255u) {
+        digit_totals[digit] = s_scan[255u];
+    }
+}

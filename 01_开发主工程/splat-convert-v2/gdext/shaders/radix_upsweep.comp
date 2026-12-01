@@ -1,0 +1,42 @@
+#version 460
+// Ported from PocketSplat (https://github.com/Artemarius/pocketsplat) — MIT License
+// Copyright (c) 2026 Artem Shamsuarov
+// Adapted for Splat Convert Studio V2.0 (Godot 4.6 RenderingDevice UBO + bounds guard).
+//
+// Pass 1: 8-bit Radix Sort Upsweep (per-block bin-major histogram)
+// Zero inter-workgroup communication, zero forward-progress assumptions (mobile-safe).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Histograms { uint histograms[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SortArgs {
+    uint sort_count;
+    uint num_blocks;
+};
+layout(std140, set = 0, binding = 3) uniform RadixPassUBO {
+    uvec4 params; // x = shift (0,8,16,24), y = elements_per_block, z = write_keys, w = pad
+};
+
+shared uint s_hist[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    if (block >= num_blocks) return;
+
+    s_hist[lid] = 0u;
+    barrier();
+
+    uint shift = params.x;
+    uint epb = params.y;
+    uint begin = block * epb;
+    uint end = min(begin + epb, sort_count);
+    for (uint i = begin + lid; i < end; i += 256u) {
+        uint digit = (keys[i] >> shift) & 0xFFu;
+        atomicAdd(s_hist[digit], 1u);
+    }
+    barrier();
+
+    histograms[lid * num_blocks + block] = s_hist[lid];
+}
